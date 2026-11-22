@@ -1,6 +1,8 @@
-"""GSMTAP UDP sender for Wireshark integration.
+"""GSMTAP UDP sender/receiver for Wireshark and SIMtrace Analyser.
 
-GSMTAP header format (big-endian, 16 bytes). Based on libosmocore's gsmtap.h.
+GSMTAP is the Osmocom packet format for GSM/UMTS traffic.  This is an
+independent implementation of its public on-wire header layout (big-endian,
+16 bytes); no libosmocore code is linked or copied.
 """
 
 import struct
@@ -19,8 +21,9 @@ GSMTAP_SIM_PPS_RSP = 0x03
 GSMTAP_SIM_RST_EVENT = 0x10
 GSMTAP_SIM_VCC_EVENT = 0x11
 
-# Per-packet flags carried in the GSMTAP header `res` byte (libosmocore
-# gsmtap.h).  sigrok-iso7816-stream sets BAD_FCS on a desynced TPDU.
+# Per-packet flags carried in the GSMTAP header `res` byte (the format used
+# by Osmocom and Wireshark).  sigrok-iso7816-stream sets BAD_FCS on a desynced
+# TPDU.
 GSMTAP_FLAG_BAD_FCS = 0x01
 
 GSMTAP_UDP_PORT = 4729
