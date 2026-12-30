@@ -388,12 +388,20 @@ class Database:
         elif ins in (0xB0, 0xD6):
             file_ok = (d.get('p1p2') or {}).get('value', 0) == 0
         sec = ((d.get('cmd') or {}).get('tpdu') or {}).get('secured') or {}
+        # ENVELOPE event download: remember the event codes so a following
+        # GET RESPONSE (Poll Interval Negotiation, 0x1C) can be decoded in
+        # decode_message.
+        envelope_events = []
+        if ins_hex == 'c2':
+            envelope_events = list((d.get('cmd') or {}).get('event_codes') or [])
         return {
             'ins': ins,
             'ins_name': d.get('ins_name'),
             'sw1': (d.get('sw') or {}).get('sw1'),
             'file_ok': file_ok,
             'por_ciphered': bool((sec.get('spi') or {}).get('por_ciphered')),
+            'envelope_event': envelope_events[0] if envelope_events else None,
+            'envelope_events': envelope_events,
         }
 
     def _selection_after(self, d, sel):
@@ -411,12 +419,18 @@ class Database:
             if (d.get('p1') or {}).get('raw') in ('03', '04'):
                 return None
         elif ins_hex == 'c0' and d.get('response_for') == 'SELECT' and sel:
-            # GET RESPONSE carrying the FCP of the last SELECT → capture the
-            # file structure so we can sanity-check record operations.
-            fd = (d.get('response') or {}).get('file_descriptor')
+            # GET RESPONSE carrying the FCP or 2G SELECT response of the
+            # last SELECT → capture the file structure so we can sanity-check
+            # record operations.
+            resp = d.get('response') or {}
+            fd = resp.get('file_descriptor')
             if fd:
                 new = dict(sel)
                 new['structure'] = fd.get('structure')
+                return new
+            if resp.get('form') == 'gsm' and resp.get('structure'):
+                new = dict(sel)
+                new['structure'] = resp.get('structure')
                 return new
         return sel
 

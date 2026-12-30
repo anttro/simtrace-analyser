@@ -2127,8 +2127,10 @@ class TestLengthMismatch(unittest.TestCase):
                          {'kind': 'truncated', 'expected': 21, 'actual': 0})
 
     def test_lc_excessive(self):
-        # ENVELOPE with Lc=3 but 4 bytes of body + SW.
-        r = decode_message(bytes.fromhex('80c2000003d10102039000'))
+        # UPDATE BINARY (case 3, no response data) with Lc=3 but 4 bytes of
+        # body + SW stays an excessive command body.  (ENVELOPE is case 4
+        # and may legitimately carry response data after the Lc bytes.)
+        r = decode_message(bytes.fromhex('00d6000003aabbccdd9000'))
         self.assertEqual(r['length_mismatch'],
                          {'kind': 'excessive', 'expected': 3, 'actual': 4})
 
@@ -2489,6 +2491,439 @@ class TestEnvelopeDecoders(unittest.TestCase):
 
 
 
+class TestBipCommandDecoding(unittest.TestCase):
+    """BIP command-object decoding (TS 102 223 V18.3.0 §6.6.27-6.6.31
+    pp. 90-95; tags TS 101 220 V18.3.0 Table 7.23 pp. 19-22; §8.7 p. 156,
+    §8.52 p. 178, §8.53-8.55 p. 179, §8.56 pp. 179-180, §8.58 p. 181,
+    §8.59 pp. 181-182, §8.70 p. 189; TS 31.111 V18.12.0 §8.61 p. 116)."""
+
+    OPEN_CHANNEL = (
+        'd02b8103014001820281828500b50103b9020200'
+        'c70b076d656761666f6e2e7275bc03021f90be05217f000001')
+    OPEN_CHANNEL_PLAIN = (
+        'd02b010301400102028182050035010339020200'
+        '470b076d656761666f6e2e72753c03021f903e05217f000001')
+
+    def _cmd(self, body_hex):
+        body = bytes.fromhex(body_hex)
+        r = decode_message(
+            bytes.fromhex('80120000%02x' % len(body)) + body + b'\x90\x00')
+        return r['cmd']
+
+    def _cmd_from_inner(self, inner_hex):
+        inner = bytes.fromhex(inner_hex)
+        return self._cmd((b'\xd0' + bytes([len(inner)]) + inner).hex())
+
+    def test_open_channel_objects(self):
+        cmd = self._cmd(self.OPEN_CHANNEL)
+        self.assertEqual(cmd['type'], 'OPEN CHANNEL')
+        self.assertEqual(cmd['qualifier'],
+                         'immediate link establishment (bearer-dependent)')
+        self.assertEqual(cmd['device_ids'],
+                         {'src': 'UICC', 'dst': 'Terminal'})
+        self.assertEqual(cmd['bip'], {
+            'bearer': '0x03',
+            'buffer_size': 512,
+            'apn': 'megafon.ru',
+            'transport': {'protocol': 2, 'name': 'TCP client, remote',
+                          'port': 8080},
+            'other_address': '127.0.0.1',
+        })
+        self.assertNotIn('channel', cmd['bip'])
+
+    def test_open_channel_cr_and_plain_tags_agree(self):
+        self.assertEqual(self._cmd(self.OPEN_CHANNEL_PLAIN)['bip'],
+                         self._cmd(self.OPEN_CHANNEL)['bip'])
+
+    def test_bearer_raw_when_parameters_present(self):
+        cmd = self._cmd_from_inner('8103014001820281823503030102')
+        self.assertEqual(cmd['bip']['bearer'], '0x03')
+        self.assertEqual(cmd['bip']['bearer_raw'], '030102')
+
+    def test_send_data_channel_data(self):
+        cmd = self._cmd('d00e8103014301820281213701013603aabbcc')
+        self.assertEqual(cmd['type'], 'SEND DATA')
+        # TS 102 223 §8.7 p. 156: destination 0x21 is Channel 1, not 0.
+        self.assertEqual(cmd['device_ids'], {'src': 'UICC', 'dst': 'Channel 1'})
+        self.assertEqual(cmd['bip'], {
+            'channel': 1,
+            'channel_data_length': 1,
+            'channel_data': 'AABBCC',
+        })
+
+    def test_receive_data_length(self):
+        cmd = self._cmd('d00e810301420182028121370101')
+        self.assertEqual(cmd['type'], 'RECEIVE DATA')
+        self.assertEqual(cmd['bip'], {
+            'channel': 1,
+            'channel_data_length': 1,
+        })
+
+    def test_channel_range_and_other_bip_commands(self):
+        # TS 102 223 §8.7: destination 0x21..0x27 = channel 1..7.
+        cmd = self._cmd_from_inner('810301430182028127370101')
+        self.assertEqual(cmd['bip']['channel'], 7)
+        cmd = self._cmd_from_inner('810301440182028121')
+        self.assertEqual(cmd['type'], 'GET CHANNEL STATUS')
+        self.assertEqual(cmd['bip'], {'channel': 1})
+
+    def test_ipv6_other_address(self):
+        cmd = self._cmd_from_inner(
+            '810301400182028182be1157'
+            '20010DB8000000000000000000000001')
+        self.assertEqual(cmd['bip']['other_address'],
+                         '2001:db8:0:0:0:0:0:1')
+
+    def test_unknown_f0_other_address_stays_raw(self):
+        # TS 102 223 §8.58 p. 181 defines only 0x21/0x57; F0 is not a
+        # pinned Other Address type and must not be decoded.
+        cmd = self._cmd_from_inner('810301400182028182be05f061626364')
+        self.assertNotIn('other_address', cmd['bip'])
+        self.assertIn({'tag': '3E', 'value': 'F061626364'}, cmd['raw_tlv'])
+
+    def test_truncated_other_address_stays_raw(self):
+        cmd = self._cmd_from_inner('810301400182028182be03217f00')
+        self.assertNotIn('other_address', cmd['bip'])
+        self.assertIn({'tag': '3E', 'value': '217F00'}, cmd['raw_tlv'])
+
+    def test_apn_fallback_plain_ascii_and_binary(self):
+        # All-printable APN accepted.
+        cmd = self._cmd_from_inner('810301400182028182470b6578616d706c652e636f6d')
+        self.assertEqual(cmd['bip']['apn'], 'example.com')
+        # Binary value cannot be decoded -> omitted, tag 0x47 kept raw.
+        cmd = self._cmd_from_inner('81030140018202818247030102ff')
+        self.assertNotIn('apn', cmd['bip'])
+        self.assertIn({'tag': '47', 'value': '0102FF'}, cmd['raw_tlv'])
+
+    def test_transport_protocols_1_to_6(self):
+        names = {
+            1: 'UDP client, remote',
+            2: 'TCP client, remote',
+            3: 'TCP server',
+            4: 'UDP client, local',
+            5: 'TCP client, local',
+            6: 'direct communication channel',
+        }
+        for proto, name in names.items():
+            cmd = self._cmd_from_inner(
+                '8103014001820281823c03%02x0050' % proto)
+            self.assertEqual(cmd['bip']['transport'],
+                             {'protocol': proto, 'name': name, 'port': 80})
+        cmd = self._cmd_from_inner('8103014001820281823c03070050')
+        self.assertEqual(cmd['bip']['transport']['name'], 'protocol 0x07')
+        cmd = self._cmd_from_inner('8103014001820281823c02021f')
+        self.assertNotIn('transport', cmd['bip'])
+        self.assertIn({'tag': '3C', 'value': '021F'}, cmd['raw_tlv'])
+
+
+class TestGetInkeyInputDecoding(unittest.TestCase):
+    """GET INKEY / GET INPUT object decoding (TS 102 223 V18.3.0 §6.6.2
+    p. 81, §6.6.3 pp. 82-83, §8.6 pp. 151-152, §8.11 p. 158, §8.23 p. 167,
+    §8.15 pp. 163-164; tags TS 101 220 V18.3.0 Table 7.23 pp. 19-20)."""
+
+    def _cmd(self, body_hex):
+        body = bytes.fromhex(body_hex)
+        r = decode_message(
+            bytes.fromhex('80120000%02x' % len(body)) + body + b'\x90\x00')
+        return r['cmd']
+
+    def _cmd_from_inner(self, inner_hex):
+        inner = bytes.fromhex(inner_hex)
+        return self._cmd((b'\xd0' + bytes([len(inner)]) + inner).hex())
+
+    def test_get_inkey_yes_no(self):
+        cmd = self._cmd('d00e8103012204820281828d03080041')
+        self.assertEqual(cmd['type'], 'GET INKEY')
+        self.assertEqual(cmd['text'], 'A')
+        self.assertEqual(cmd['input'], {
+            'kind': 'get_inkey',
+            'alphabet': False,
+            'digits_only': False,
+            'ucs2': False,
+            'yes_no': True,
+            'immediate': False,
+            'help': False,
+        })
+
+    def test_get_input_live_fixture(self):
+        cmd = self._cmd(
+            'd03c8103012304820281828d2d080412043204350434043804420435'
+            '0020004d006f00620069006c0065002d00490044002000500049004e'
+            '003191020410')
+        self.assertEqual(cmd['type'], 'GET INPUT')
+        # The live prompt text is Russian "Введите " + "Mobile-ID PIN1".
+        self.assertEqual(cmd['text'], 'Введите Mobile-ID PIN1')
+        self.assertEqual(cmd['response_length'], {'min': 4, 'max': 16})
+        self.assertEqual(cmd['input'], {
+            'kind': 'get_input',
+            'alphabet': False,
+            'digits_only': True,
+            'ucs2': False,
+            'hidden': True,
+            'packed': False,
+            'help': False,
+        })
+
+    def test_default_text_tag_97(self):
+        cmd = self._cmd_from_inner(
+            '810301230482028182'          # command details + device ids
+            '8d020041'                    # text string: DCS 00 + 'A'
+            '91020110'                    # response length 1..16
+            '9703004142')                 # default text: DCS 00 + 'AB'
+        self.assertEqual(cmd['default_text'], 'AB')
+        self.assertEqual(cmd['text'], 'A')
+        self.assertEqual(cmd['input']['kind'], 'get_input')
+        self.assertTrue(cmd['input']['hidden'])
+
+    def test_tag_9d_is_not_default_text(self):
+        # Table 7.23 assigns Default Text 17/97; 1D/9D is a different
+        # reserved-for-3GPP object and must stay in raw_tlv.
+        cmd = self._cmd_from_inner(
+            '8103012304820281828d02004191020110'
+            '9d03004142')
+        self.assertNotIn('default_text', cmd)
+        self.assertIn({'tag': '1D', 'value': '004142'}, cmd['raw_tlv'])
+
+    def test_get_inkey_qualifier_combinations(self):
+        def inp(q):
+            return self._cmd_from_inner('81030122%02x82028182' % q)['input']
+
+        r = inp(0x05)  # Yes/No disables the b1/b2 character sets even if b1 set
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['yes_no']), (False, False, False, True))
+        r = inp(0x08)  # immediate digit response
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['yes_no'], r['immediate'], r['help']),
+                         (False, True, False, False, True, False))
+        r = inp(0x80)  # help
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['yes_no'], r['immediate'], r['help']),
+                         (False, True, False, False, False, True))
+        r = inp(0x0B)  # alphabet + UCS2 + immediate
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['yes_no'], r['immediate'], r['help']),
+                         (True, False, True, False, True, False))
+        r = inp(0x00)
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['yes_no'], r['immediate'], r['help']),
+                         (False, True, False, False, False, False))
+
+    def test_get_input_qualifier_combinations(self):
+        def inp(q):
+            return self._cmd_from_inner('81030123%02x82028182' % q)['input']
+
+        r = inp(0x01)
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['hidden'], r['packed'], r['help']),
+                         (True, False, False, False, False, False))
+        r = inp(0x02)
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['hidden'], r['packed'], r['help']),
+                         (False, True, True, False, False, False))
+        r = inp(0x08)
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['hidden'], r['packed'], r['help']),
+                         (False, True, False, False, True, False))
+        r = inp(0x80)
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['hidden'], r['packed'], r['help']),
+                         (False, True, False, False, False, True))
+        r = inp(0x8F)
+        self.assertEqual((r['alphabet'], r['digits_only'], r['ucs2'],
+                          r['hidden'], r['packed'], r['help']),
+                         (True, False, True, True, True, True))
+
+    def test_input_omitted_without_qualifier(self):
+        cmd = self._cmd_from_inner('8102012382028182')
+        self.assertEqual(cmd['type'], 'GET INPUT')
+        self.assertNotIn('input', cmd)
+
+
+class TestPollNegotiation(unittest.TestCase):
+    """Poll Interval Negotiation (TS 102 223 V18.3.0 §8.25 pp. 168-169
+    event 0x1C, §7.5.22.1 p. 140 / §7.5.22.2 p. 141, §8.97 p. 200,
+    §8.8 p. 157; tags TS 101 220 V18.3.0 Table 7.23 p. 19)."""
+
+    ACCEPTED = {'result': 0, 'result_name': 'accepted',
+                'unit': None, 'interval': None, 'seconds': None}
+
+    def _neg(self, hexstr):
+        from simtrace_analyser.decode import _decode_poll_negotiation
+        return _decode_poll_negotiation(
+            bytes.fromhex(hexstr) if hexstr is not None else None)
+
+    def test_empty_response_means_accepted(self):
+        from simtrace_analyser.decode import _decode_poll_negotiation
+        self.assertEqual(_decode_poll_negotiation(None), self.ACCEPTED)
+        self.assertEqual(_decode_poll_negotiation(b''), self.ACCEPTED)
+        self.assertEqual(self._neg('110100'), self.ACCEPTED)
+
+    def test_modified_with_duration(self):
+        self.assertEqual(self._neg('1101020402011E'), {
+            'result': 2, 'result_name': 'modified',
+            'unit': 1, 'interval': 30, 'seconds': 30,
+            'unit_name': 'seconds',
+        })
+
+    def test_rejected(self):
+        self.assertEqual(self._neg('11010104020102'), {
+            'result': 1, 'result_name': 'rejected',
+            'unit': 1, 'interval': 2, 'seconds': 2,
+            'unit_name': 'seconds',
+        })
+
+    def test_cr_set_tags_and_tenths(self):
+        self.assertEqual(self._neg('9101028402020F'), {
+            'result': 2, 'result_name': 'modified',
+            'unit': 2, 'interval': 15, 'seconds': 1.5,
+            'unit_name': 'tenths of seconds',
+        })
+
+    def test_malformed_returns_none(self):
+        from simtrace_analyser.decode import _decode_poll_negotiation
+        self.assertIsNone(self._neg('1102'))
+        self.assertIsNone(_decode_poll_negotiation(b'zz'))
+        self.assertIsNone(_decode_poll_negotiation('zz'))
+        self.assertIsNone(self._neg('0402011E'))  # duration with no result
+
+    def test_envelope_event_codes_and_duration(self):
+        r = decode_message(bytes.fromhex(
+            '80C200000DD60B19011C820282810402011E9000'))
+        cmd = r['cmd']
+        self.assertEqual(cmd['type'], 'EVENT DOWNLOAD')
+        self.assertEqual(cmd['events'], ['Poll Interval Negotiation'])
+        self.assertEqual(cmd['event_codes'], [0x1C])
+        self.assertEqual(cmd['duration'], {'value': 30, 'unit': 'seconds'})
+        # Empty response data with SW 9000 means accepted.
+        self.assertEqual(r['response']['poll_negotiation'], self.ACCEPTED)
+
+    def test_envelope_inline_response_data(self):
+        # TS 102 221 V18.4.0 §7.4.2.2 p. 57: ENVELOPE is case 4 and may
+        # return response data || SW.  A trace TPDU carries command data
+        # then response data then SW.
+        r = decode_message(bytes.fromhex(
+            '80C200000DD60B19011C820282810402011E'
+            '1101020402011E9000'))
+        self.assertNotIn('length_mismatch', r)
+        self.assertEqual(r['body']['size'], 0x0D)
+        self.assertEqual(r['response'], {'poll_negotiation': {
+            'result': 2, 'result_name': 'modified',
+            'unit': 1, 'interval': 30, 'seconds': 30,
+            'unit_name': 'seconds',
+        }})
+
+    def test_get_response_poll_negotiation(self):
+        data = bytes.fromhex('1101020402011E')
+        raw = (bytes.fromhex('00C00000%02x' % len(data)) + data
+               + b'\x90\x00')
+        r = decode_message(raw, prev={'ins': 0xC2, 'ins_name': 'ENVELOPE',
+                                      'sw1': '61',
+                                      'envelope_event': 0x1C})
+        self.assertEqual(r['response_for'], 'ENVELOPE')
+        self.assertEqual(r['response'], {'poll_negotiation': {
+            'result': 2, 'result_name': 'modified',
+            'unit': 1, 'interval': 30, 'seconds': 30,
+            'unit_name': 'seconds',
+        }})
+        r = decode_message(raw, prev={'ins': 0xC2, 'ins_name': 'ENVELOPE',
+                                      'sw1': '61',
+                                      'envelope_events': [0x1C]})
+        self.assertEqual(r['response'], {'poll_negotiation': {
+            'result': 2, 'result_name': 'modified',
+            'unit': 1, 'interval': 30, 'seconds': 30,
+            'unit_name': 'seconds',
+        }})
+
+    def test_get_response_other_event_not_negotiation(self):
+        data = bytes.fromhex('1101020402011E')
+        raw = (bytes.fromhex('00C00000%02x' % len(data)) + data
+               + b'\x90\x00')
+        r = decode_message(raw, prev={'ins': 0xC2, 'ins_name': 'ENVELOPE',
+                                      'sw1': '61',
+                                      'envelope_event': 0x03})
+        self.assertNotIn('response', r)
+
+    def test_context_from_decoded_maps_envelope_event(self):
+        from simtrace_analyser.database import Database
+        db = Database.__new__(Database)
+        env = decode_message(bytes.fromhex(
+            '80C200000DD60B19011C820282810402011E9000'))
+        ctx = db._context_from_decoded(env)
+        self.assertEqual(ctx['envelope_event'], 0x1C)
+        self.assertEqual(ctx['envelope_events'], [0x1C])
+        other = decode_message(bytes.fromhex(
+            '80C200000CD60A190103020282811B01029000'))
+        self.assertEqual(db._context_from_decoded(other)['envelope_event'], 0x03)
+        # An ENVELOPE without an Event list has no event code.
+        sms = decode_message(bytes.fromhex(
+            '80C2000008D1068202818301009000'))
+        self.assertIsNone(db._context_from_decoded(sms)['envelope_event'])
+        sel = decode_message(bytes.fromhex('80A40000023F009000'))
+        self.assertIsNone(db._context_from_decoded(sel)['envelope_event'])
+
+
+class TestTrAdditionalInfoAndTimers(unittest.TestCase):
+    """TERMINAL RESPONSE additional info and timer objects (TS 102 223
+    V18.3.0 §8.12.0 pp. 158-160, §8.12.2 p. 160, §8.12.3 pp. 160-161;
+    TS 31.111 V18.12.0 §8.12 pp. 96-97 / §8.12.2 p. 97; TS 102 223
+    §6.8.0 pp. 101-102, §8.37/§8.38 pp. 173-174, §6.8.4 p. 102)."""
+
+    def _tr(self, hexstr):
+        from simtrace_analyser.decode import _decode_tr_response
+        return _decode_tr_response(bytes.fromhex(hexstr))
+
+    def test_me_unable_additional_info(self):
+        r = self._tr('83022001')
+        self.assertEqual(r['code'], '0x20')
+        self.assertEqual(r['name'], 'ME currently unable to process command')
+        self.assertEqual(r['additional_info'], '0x01')
+        self.assertEqual(r['additional_info_name'], 'Screen is busy')
+
+    def test_ms_3gpp_additions(self):
+        # TS 31.111 V18.12.0 §8.12.2 p. 97 adds 03 (SS) and 08 (USSD).
+        self.assertEqual(self._tr('83022003')['additional_info_name'],
+                         'Terminal currently busy on SS transaction')
+        self.assertEqual(self._tr('83022008')['additional_info_name'],
+                         'Terminal currently busy on USSD transaction')
+        self.assertEqual(self._tr('8302200A')['additional_info_name'],
+                         'No NAA active')
+
+    def test_network_unable_only_zero_named(self):
+        r = self._tr('83022100')
+        self.assertEqual(r['code'], '0x21')
+        self.assertEqual(r['additional_info'], '0x00')
+        self.assertEqual(r['additional_info_name'],
+                         'No specific cause can be given')
+        r = self._tr('83022101')
+        self.assertEqual(r['additional_info'], '0x01')
+        self.assertNotIn('additional_info_name', r)
+
+    def test_unknown_additional_info_kept_as_hex(self):
+        r = self._tr('8302200B')
+        self.assertEqual(r['additional_info'], '0x0B')
+        self.assertNotIn('additional_info_name', r)
+
+    def test_basic_result_unchanged(self):
+        r = self._tr('830100')
+        self.assertEqual(r['code'], '0x00')
+        self.assertEqual(r['name'], 'Command performed successfully')
+        self.assertNotIn('additional_info', r)
+        self.assertNotIn('additional_info_name', r)
+
+    def test_timer_objects(self):
+        r = self._tr('2401032503010203')
+        self.assertEqual(r['timer_id'], 3)
+        self.assertEqual(r['timer_value'], '10:20:30')
+        self.assertEqual(r, {'timer_id': 3, 'timer_value': '10:20:30'})
+
+    def test_timer_cr_tags_and_combined_result(self):
+        r = self._tr('830100A40103A503010203')
+        self.assertEqual(r['code'], '0x00')
+        self.assertEqual(r['name'], 'Command performed successfully')
+        self.assertEqual(r['timer_id'], 3)
+        self.assertEqual(r['timer_value'], '10:20:30')
+
+
 class TestQualifiers(unittest.TestCase):
     """Phase 3: §8.6 qualifier decoding for the remaining commands."""
 
@@ -2750,10 +3185,15 @@ class TestNewFileDecoders(unittest.TestCase):
     """Audit: file decoders added per UICC_FILES.md."""
 
     def test_ecc_bcd_and_esc(self):
-        from simtrace_analyser.decode import _decode_ecc
-        r = _decode_ecc(bytes.fromhex('11f200'), p1=None)
-        self.assertEqual(r['number'], '112')
-        self.assertEqual(r['esc'], '0x00')
+        # TS 51.011 10.3.27 pp. 58-59: DF.GSM EF.ECC is transparent, 3-byte
+        # codes only (no emergency category byte): 6 BCD digits packed
+        # nibble-wise with unused F nibbles.
+        from simtrace_analyser.decode import _decode_ecc_sim
+        self.assertEqual(_decode_ecc_sim(bytes.fromhex('19F1FF')), {'number': '911'})
+        self.assertEqual(_decode_ecc_sim(bytes.fromhex('11F2FF')), {'number': '112'})
+        self.assertEqual(_decode_ecc_sim(bytes.fromhex('19F1FF11F2FF')),
+                         {'numbers': ['911', '112']})
+        self.assertEqual(_decode_ecc_sim(bytes.fromhex('FFFFFFFF')), {'empty': True})
 
     def test_kc_ksi(self):
         from simtrace_analyser.decode import _decode_kc
@@ -3384,6 +3824,719 @@ class TestSpecTables(unittest.TestCase):
         names['6f65'].add('EF_RPLMNAcT')  # legacy value, not re-assigned
         for fid, name in KNOWN_FIDS.items():
             self.assertIn(name, names.get(fid, set()), f'{fid}={name}')
+
+
+class TestDfAwareDispatch(unittest.TestCase):
+    """DF-specific decoders win over the flat FID registry."""
+
+    def test_df_normalization(self):
+        from simtrace_analyser.decode import _normalize_df
+        self.assertEqual(_normalize_df('7f20'), 'df_gsm')
+        for df in ('7fff', 'ADF.USIM', 'aid:a0000000871002ff49ff0589',
+                   'aid:a000000087100bff'):
+            self.assertEqual(_normalize_df(df), 'adf.usim', df)
+        for df in ('ADF.ISIM', 'aid:a0000000871004ff49'):
+            self.assertEqual(_normalize_df(df), 'adf.isim', df)
+        self.assertEqual(_normalize_df('5F3A'), '5f3a')
+        self.assertEqual(_normalize_df(None), '')
+
+    def test_ust_vs_sst(self):
+        from simtrace_analyser.decode import _decode_file_data
+        sst = _decode_file_data('6f38', bytes.fromhex('0c'), df='7f20')
+        self.assertEqual(sst['ef'], 'EF_SST')
+        self.assertEqual(sst['services'][0]['n'], 2)
+        self.assertTrue(sst['services'][0]['allocated'])
+        self.assertTrue(sst['services'][0]['activated'])
+        # mixed-case FID/DF still resolves the name and decoder
+        sst_upper = _decode_file_data('6F38', bytes.fromhex('0c'), df='7F20')
+        self.assertEqual(sst_upper['ef'], 'EF_SST')
+        self.assertEqual(sst_upper['fid'], '6f38')
+        for df in ('7fff', 'adf.usim', 'aid:a0000000871002ff49'):
+            ust = _decode_file_data('6f38', bytes.fromhex('07'), df=df)
+            self.assertNotIn('allocated', ust['services'][0])
+            self.assertEqual([s['n'] for s in ust['services']], [1, 2, 3], df)
+
+    def test_ecc_vs_usim(self):
+        from simtrace_analyser.decode import _decode_file_data
+        sim = _decode_file_data('6fb7', bytes.fromhex('19F1FF'), df='7f20')
+        self.assertEqual(sim['number'], '911')
+        usim = _decode_file_data('6fb7', bytes.fromhex('19F1FF01'),
+                                 df='adf.usim')
+        self.assertEqual(usim['code'], '911')
+        self.assertEqual(usim['category'], 'police')
+        self.assertEqual(_decode_file_data('6fb7', bytes.fromhex('19F1FF'))['number'],
+                         '911')
+        aid = _decode_file_data('6fb7', bytes.fromhex('11F2FF40'),
+                                df='aid:a0000000871002ff49')
+        self.assertEqual(aid['code'], '112')
+        self.assertEqual(aid['category'], 'automatic eCall')
+
+    def test_ad_variants(self):
+        from simtrace_analyser.decode import _decode_file_data
+        sim = _decode_file_data('6fad', bytes.fromhex('000000ff'), df='7f20')
+        self.assertNotIn('mnc_length', sim)
+        sim2 = _decode_file_data('6fad', bytes.fromhex('00000003'), df='7f20')
+        self.assertEqual(sim2['mnc_length'], 3)
+        usim = _decode_file_data('6fad', bytes.fromhex('000000ff'), df='7fff')
+        self.assertEqual(usim['mnc_length'], 255)
+        isim = _decode_file_data('6fad', bytes.fromhex('00000003'),
+                                 df='aid:a0000000871004ff')
+        self.assertNotIn('mnc_length', isim)
+
+    def test_pbr_vs_sai_and_phonebook(self):
+        from simtrace_analyser.decode import _decode_file_data
+        raw = bytes.fromhex('A80AC0034F3A02C5034F0904')
+        self.assertEqual(_decode_file_data('4f30', raw, df='5f3a')['master'], '4F3A')
+        self.assertEqual(_decode_file_data('4f30', raw)['master'], '4F3A')
+        self.assertIsNone(_decode_file_data('4f30', raw, df='5f70'))
+
+
+class TestServiceTablesAndScalars(unittest.TestCase):
+    def test_ust_services_147_to_150(self):
+        from simtrace_analyser.decode import _decode_service_table, UST_SERVICES
+        # service n -> bit (n-1): 147..150 are byte 18 bits 2..5 = 0x3C.
+        r = _decode_service_table(bytes([0] * 18 + [0x3C]), UST_SERVICES)
+        self.assertEqual([(s['n'], s['name']) for s in r['services']], [
+            (147, '5MBS UE pre-configuration'),
+            (148, "UE configured for using 'Operator controlled signal threshold per access technology'"),
+            (149, 'A2X'),
+            (150, 'IMS Data Channel Indication'),
+        ])
+
+    def test_est_service_table(self):
+        from simtrace_analyser.decode import _decode_file_data
+        r = _decode_file_data('6f56', bytes.fromhex('07'))
+        self.assertEqual(r['ef'], 'EF_EST')
+        self.assertEqual([(s['n'], s['name']) for s in r['services']], [
+            (1, 'Fixed Dialling Numbers (FDN)'),
+            (2, 'Barred Dialling Numbers (BDN)'),
+            (3, 'APN Control List (ACL)'),
+        ])
+
+    def test_sst_allocated_activated(self):
+        from simtrace_analyser.decode import _decode_sst
+        self.assertEqual(_decode_sst(bytes.fromhex('0C')), {'services': [
+            {'n': 2, 'name': 'Abbreviated Dialling Numbers (ADN)',
+             'allocated': True, 'activated': True}]})
+        self.assertEqual(_decode_sst(bytes.fromhex('04')), {'services': [
+            {'n': 2, 'name': 'Abbreviated Dialling Numbers (ADN)',
+             'allocated': True, 'activated': False}]})
+        # TS 51.011 §10.3.7 p. 41: with the allocation bit 0, the second
+        # bit has no meaning and must not be reported as "activated".
+        self.assertEqual(_decode_sst(bytes.fromhex('08')), {'services': [
+            {'n': 2, 'name': 'Abbreviated Dialling Numbers (ADN)',
+             'allocated': False, 'activated': False}]})
+        self.assertEqual(_decode_sst(bytes.fromhex('C0')), {'services': [
+            {'n': 4, 'name': 'Short Message Storage (SMS)',
+             'allocated': True, 'activated': True}]})
+        self.assertEqual(_decode_sst(bytes.fromhex('00')), {'services': []})
+
+    def test_acc_class_bit_order(self):
+        from simtrace_analyser.decode import _decode_acc
+        self.assertEqual(_decode_acc(bytes.fromhex('8000'))['access_classes'], [15])
+        self.assertEqual(_decode_acc(bytes.fromhex('0001'))['access_classes'], [0])
+        self.assertEqual(_decode_acc(bytes.fromhex('8001'))['access_classes'], [15, 0])
+        self.assertEqual(_decode_acc(bytes.fromhex('0000'))['access_classes'], [])
+
+    def test_plmn_act_ec_gsm_iot_code(self):
+        from simtrace_analyser.decode import _decode_plmn_act
+        self.assertIn('EC-GSM-IoT', _decode_plmn_act(0x0088))
+        self.assertNotIn('GSM', _decode_plmn_act(0x0088))
+        self.assertEqual(_decode_plmn_act(0x0084), ['GSM'])
+        self.assertEqual(_decode_plmn_act(0x0086), ['GSM'])
+        self.assertEqual(sorted(_decode_plmn_act(0x008C)),
+                         ['EC-GSM-IoT', 'GSM'])
+
+    def test_fplmn_skips_ff_slots(self):
+        from simtrace_analyser.decode import _decode_fplmn, _decode_plmn_list
+        r = _decode_fplmn(bytes.fromhex('22F860FFFFFF62F210'))
+        self.assertEqual(r['plmns'], [{'mcc': '228', 'mnc': '06'},
+                                      {'mcc': '262', 'mnc': '01'}])
+        self.assertEqual(_decode_fplmn(bytes.fromhex('FFFFFFFF'))['plmns'], [])
+        # the other PLMN lists keep stopping at the first empty slot
+        self.assertEqual(len(_decode_plmn_list(bytes.fromhex('22F860FFFFFF62F210'))['plmns']), 1)
+
+    def test_hpplmn_interval(self):
+        from simtrace_analyser.decode import _decode_file_data
+        r = _decode_file_data('6f31', bytes.fromhex('05'))
+        self.assertEqual(r['ef'], 'EF_HPPLMN')
+        self.assertEqual(r['interval'], '0x05')
+
+    def test_spn_display_condition_flags(self):
+        from simtrace_analyser.decode import _decode_spn
+        # TS 31.102 V18.10.0 §4.2.12 p. 38: B1 requires display of the
+        # registered PLMN name in HPLMN or an EF.SPDI PLMN; B2=0 requires
+        # display of the service provider name in any other PLMN (B2=1 not).
+        r = _decode_spn(bytes.fromhex('0147534d2d52204348ffffffffffffffff'))
+        self.assertEqual(r, {
+            'display_condition': '0x01',
+            'display_registered_plmn_in_hplmn_or_spdi': True,
+            'display_spn_when_not_hplmn_or_spdi': True,
+            'name': 'GSM-R CH',
+        })
+        r = _decode_spn(bytes.fromhex('00') + b'X')
+        self.assertFalse(r['display_registered_plmn_in_hplmn_or_spdi'])
+        self.assertTrue(r['display_spn_when_not_hplmn_or_spdi'])
+        r = _decode_spn(bytes.fromhex('02') + b'X')
+        self.assertEqual(r['display_condition'], '0x02')
+        self.assertFalse(r['display_registered_plmn_in_hplmn_or_spdi'])
+        self.assertFalse(r['display_spn_when_not_hplmn_or_spdi'])
+
+
+class TestSmspVectors(unittest.TestCase):
+    def test_live_indicators_and_sca(self):
+        from simtrace_analyser.decode import _decode_smsp
+        r = _decode_smsp(bytes.fromhex(
+            'ffffffffffffffffffffffffffe9ffffffffffffffffffffffff'
+            '07919733824009f0ffffffff0000ff'))
+        self.assertEqual(r['param_indicators'], '0xE9')
+        self.assertEqual(r['sca'], '+79332804900')
+        self.assertEqual(r['tp_pid'], '0x00')
+        self.assertEqual(r['tp_vp'], '0xFF')
+        self.assertNotIn('tp_da', r)
+        self.assertNotIn('tp_dcs', r)
+
+    def test_tp_da_length_is_digit_count(self):
+        from simtrace_analyser.decode import _decode_smsp
+        raw = ('FF' * 13 + 'FE' + '048121430000FFFFFFFFFFFF'
+               + 'FF' * 12 + 'FF' * 3)
+        r = _decode_smsp(bytes.fromhex(raw))
+        self.assertEqual(r['param_indicators'], '0xFE')
+        self.assertEqual(r['tp_da'], '1234')
+
+    def test_sca_empty_and_length(self):
+        from simtrace_analyser.decode import _decode_smsp_sca
+        self.assertEqual(_decode_smsp_sca(bytes.fromhex('00') + b'\x00' * 11), '')
+        self.assertEqual(_decode_smsp_sca(bytes.fromhex('ff') + b'\xff' * 11), '')
+        self.assertEqual(_decode_smsp_sca(bytes.fromhex('07919733824009f0ffffffff')),
+                         '+79332804900')
+
+
+class TestEccSimAndUsim(unittest.TestCase):
+    def test_sim_ecc_vectors(self):
+        from simtrace_analyser.decode import _decode_ecc_sim
+        self.assertEqual(_decode_ecc_sim(bytes.fromhex('19F1FF')), {'number': '911'})
+        self.assertEqual(_decode_ecc_sim(bytes.fromhex('11F2FF')), {'number': '112'})
+        self.assertEqual(_decode_ecc_sim(bytes.fromhex('19F1FF11F2FF')),
+                         {'numbers': ['911', '112']})
+        self.assertEqual(_decode_ecc_sim(bytes.fromhex('FFFFFFFF')), {'empty': True})
+
+    def test_usim_ecc_vectors(self):
+        from simtrace_analyser.decode import _decode_ecc_usim
+        self.assertEqual(_decode_ecc_usim(bytes.fromhex('19F1FF01')),
+                         {'code': '911', 'category': 'police'})
+        self.assertEqual(_decode_ecc_usim(bytes.fromhex('19F3FF02')),
+                         {'code': '913', 'category': 'ambulance'})
+        self.assertEqual(_decode_ecc_usim(bytes.fromhex('11F2FF40')),
+                         {'code': '112', 'category': 'automatic eCall'})
+        self.assertEqual(_decode_ecc_usim(bytes.fromhex('19F1FF424F4204')),
+                         {'code': '911', 'category': 'fire brigade', 'alpha': 'BOB'})
+        self.assertEqual(_decode_ecc_usim(bytes.fromhex('19F1FF800042004F004205')),
+                         {'code': '911', 'category': 'police, fire brigade',
+                          'alpha': 'BOB'})
+        self.assertEqual(_decode_ecc_usim(bytes.fromhex('19F1FF80')),
+                         {'code': '911', 'category': '0x80'})
+        self.assertEqual(_decode_ecc_usim(bytes.fromhex('FFFFFFFFFFFF')),
+                         {'empty': True})
+        self.assertEqual(_decode_ecc_usim(bytes.fromhex('FFFFFF02')),
+                         {'empty': True})
+        self.assertEqual(_decode_ecc_usim(bytes.fromhex('19F1FF')),
+                         {'raw': '19F1FF'})
+
+
+class TestAdnAndBdnLayout(unittest.TestCase):
+    def test_bdn_15_byte_layout(self):
+        from simtrace_analyser.decode import _decode_file_data
+        raw = bytes.fromhex('54455354' + '06' + '91' + '2143658709'
+                            + 'FF' * 7 + '03')
+        r = _decode_file_data('6f4d', raw)
+        self.assertEqual(r['ef'], 'EF_BDN')
+        self.assertEqual(r['name'], 'TEST')
+        self.assertEqual(r['number'], '+1234567890')
+        self.assertEqual(r['cmi'], 3)
+        self.assertNotIn('ccp', r)
+        self.assertNotIn('ext1', r)
+
+    def test_adn_14_byte_unchanged(self):
+        from simtrace_analyser.decode import _decode_file_data
+        raw = bytes.fromhex('42204841203120536963FFFFFFFFFFFF06810628560810FFFFFFFFFFFFFF')
+        r = _decode_file_data('6f3a', raw)
+        self.assertEqual(r['name'], 'B HA 1 Sic')
+        self.assertEqual(r['number'], '6082658001')
+        self.assertNotIn('cmi', r)
+
+
+class TestPnnTextVectors(unittest.TestCase):
+    def test_live_pnn_vectors(self):
+        from simtrace_analyser.decode import _decode_pnn_text
+        cases = [
+            ('8441b6390c', 'Alfa'),
+            ('87cdb43cec268701', 'Miranda'),
+            ('83d7b41b', 'Win'),
+            ('83cdb41c442db3cbeb771b', 'Mir Telekom'),
+            ('82ab1b885a6697d7ef36', '+7 Telekom'),
+            ('85c6b23b8d07', 'Fenix'),
+            ('83cde514', 'MKS'),
+            ('91004d006900720061006e00640061', 'Miranda'),
+        ]
+        for hx, want in cases:
+            self.assertEqual(_decode_pnn_text(bytes.fromhex(hx)), want, hx)
+
+    def test_trailing_cr_is_real_data_in_sms_and_pnn(self):
+        # TS 23.038 V18.0.0 §6.1.2.3.1's padding-CR removal is USSD-specific;
+        # §6.1.2.1.1 (SMS packing) states no such removal, so a real final CR
+        # (and the PNN/network-name text) must preserve it.
+        from simtrace_analyser.decode import _decode_gsm7, _decode_pnn_text
+        self.assertEqual(_decode_gsm7(bytes.fromhex('cdb43cec26871b'), 8),
+                         'Miranda\r')
+        self.assertEqual(_decode_pnn_text(bytes.fromhex('80cdb43cec26871b')),
+                         'Miranda\r')
+
+
+class TestAdVariants(unittest.TestCase):
+    def test_op_mode_enum(self):
+        from simtrace_analyser.decode import _decode_ad
+        cases = {
+            '00': 'normal operation',
+            '80': 'type approval',
+            '01': 'normal operation + specific facilities',
+            '81': 'type approval + specific facilities',
+            '02': 'maintenance (off line)',
+            '04': 'cell test operation',
+            '03': '0x03',
+        }
+        for b, want in cases.items():
+            r = _decode_ad(bytes.fromhex(b + 'aabb03'))
+            self.assertEqual(r['op_mode'], want, b)
+            self.assertNotIn('test_mode', r)
+        self.assertEqual(_decode_ad(bytes.fromhex('80aabb03'))['additional_info'],
+                         'AABB')
+        self.assertEqual(_decode_ad(bytes.fromhex('80aabb03'))['mnc_length'], 3)
+
+    def test_mnc_length_per_variant(self):
+        from simtrace_analyser.decode import _decode_ad
+        self.assertNotIn('mnc_length',
+                         _decode_ad(bytes.fromhex('000000ff'), variant='sim'))
+        self.assertEqual(_decode_ad(bytes.fromhex('00000002'), variant='sim')['mnc_length'], 2)
+        self.assertEqual(_decode_ad(bytes.fromhex('000000ff'), variant='usim')['mnc_length'], 255)
+        self.assertNotIn('mnc_length',
+                         _decode_ad(bytes.fromhex('00000003'), variant='isim'))
+
+
+class TestArrStructured(unittest.TestCase):
+    def test_simple_vectors(self):
+        from simtrace_analyser.decode import _decode_arr
+        r = _decode_arr(bytes.fromhex('800101a40683010a950108'))
+        self.assertEqual(r['rules'], [
+            {'tag': '0x80', 'hex': '01'},
+            {'tag': '0xA4', 'hex': '83010A950108'},
+        ])
+        self.assertEqual(r['decoded_rules'], [
+            'AM 0x01 (READ/SEARCH (EF) / DELETE FILE child (DF)): ADM1 (verify)'])
+        r = _decode_arr(bytes.fromhex(
+            '800102a010a406830101950108a4068301029501088001019000'))
+        self.assertEqual(r['decoded_rules'], [
+            'AM 0x02 (UPDATE/ERASE (EF) / CREATE FILE EF (DF)): '
+            '(PIN Appl 1 (verify) OR PIN Appl 2 (verify))',
+            'AM 0x01 (READ/SEARCH (EF) / DELETE FILE child (DF)): always',
+        ])
+        self.assertEqual(
+            _decode_arr(bytes.fromhex('8401329000'))['decoded_rules'],
+            ['INCREASE (AM_DO 0x84, INS 0x32): always'])
+        self.assertEqual(
+            _decode_arr(bytes.fromhex('8401D49000'))['decoded_rules'],
+            ['RESIZE FILE (AM_DO 0x84, INS 0xD4): always'])
+        self.assertEqual(
+            _decode_arr(bytes.fromhex('8001819000'))['decoded_rules'],
+            ['AM 0x81 (bits 7-4 proprietary + READ/SEARCH (EF) / '
+             'DELETE FILE child (DF)): always'])
+
+    def test_sc_forms_and_usage(self):
+        from simtrace_analyser.decode import _decode_arr
+        # A4 with usage 00 -> verification not used; 01 -> usage 0x01
+        self.assertEqual(
+            _decode_arr(bytes.fromhex('800101a406830101950100'))['decoded_rules'],
+            ['AM 0x01 (READ/SEARCH (EF) / DELETE FILE child (DF)): '
+             'PIN Appl 1 (verification not used)'])
+        self.assertEqual(
+            _decode_arr(bytes.fromhex('800101a406830101950101'))['decoded_rules'],
+            ['AM 0x01 (READ/SEARCH (EF) / DELETE FILE child (DF)): '
+             'PIN Appl 1 (usage 0x01)'])
+        # unknown key reference
+        self.assertEqual(
+            _decode_arr(bytes.fromhex('800101a40383010f'))['decoded_rules'],
+            ['AM 0x01 (READ/SEARCH (EF) / DELETE FILE child (DF)): '
+             'key ref 0x0F (verify)'])
+        # AND template and the ISO NOT label
+        self.assertEqual(
+            _decode_arr(bytes.fromhex('800101af07a40383010a9000'))['decoded_rules'],
+            ['AM 0x01 (READ/SEARCH (EF) / DELETE FILE child (DF)): '
+             '(ADM1 (verify) AND always)'])
+        self.assertEqual(
+            _decode_arr(bytes.fromhex('800101a705a40383010a'))['decoded_rules'],
+            ['AM 0x01 (READ/SEARCH (EF) / DELETE FILE child (DF)): '
+             'NOT (ISO 7816-4) (ADM1 (verify))'])
+        # A7 contains security condition data objects (plural): keep all.
+        self.assertEqual(
+            _decode_arr(bytes.fromhex('800101a70490009700'))['decoded_rules'],
+            ['AM 0x01 (READ/SEARCH (EF) / DELETE FILE child (DF)): '
+             'NOT (ISO 7816-4) (always, never)'])
+
+
+class TestPbrDecode(unittest.TestCase):
+    VECTORS = [
+        ('A80AC0034F3A02C5034F0904AA0ACB034F3D07C2034F4A06', '4F3A', [
+            {'link': 1, 'tag': 'C0', 'kind': 'EF.ADN', 'fid': '4F3A', 'sfi': '02'},
+            {'link': 1, 'tag': 'C5', 'kind': 'EF.PBC', 'fid': '4F09', 'sfi': '04'},
+            {'link': 3, 'tag': 'CB', 'kind': 'EF.CCP1', 'fid': '4F3D', 'sfi': '07'},
+            {'link': 3, 'tag': 'C2', 'kind': 'EF.EXT1', 'fid': '4F4A', 'sfi': '06'},
+        ], ['4F3A', '4F09', '4F3D', '4F4A'], None),
+        ('A808C0024F3AC1024F09A90AC6034F0B06C7034F0C07', '4F3A', [
+            {'link': 1, 'tag': 'C0', 'kind': 'EF.ADN', 'fid': '4F3A', 'sfi': None},
+            {'link': 1, 'tag': 'C1', 'kind': 'EF.IAP', 'fid': '4F09', 'sfi': None},
+            {'link': 2, 'tag': 'C6', 'kind': 'EF.GRP', 'fid': '4F0B', 'sfi': '06'},
+            {'link': 2, 'tag': 'C7', 'kind': 'EF.AAS', 'fid': '4F0C', 'sfi': '07'},
+        ], ['4F3A', '4F09', '4F0B', '4F0C'], '4F09'),
+        ('A80AC0034F3A02C5034F0904AA0ACB034F3D07C2034F4A06' + 'FF' * 8,
+         '4F3A', [
+            {'link': 1, 'tag': 'C0', 'kind': 'EF.ADN', 'fid': '4F3A', 'sfi': '02'},
+            {'link': 1, 'tag': 'C5', 'kind': 'EF.PBC', 'fid': '4F09', 'sfi': '04'},
+            {'link': 3, 'tag': 'CB', 'kind': 'EF.CCP1', 'fid': '4F3D', 'sfi': '07'},
+            {'link': 3, 'tag': 'C2', 'kind': 'EF.EXT1', 'fid': '4F4A', 'sfi': '06'},
+        ], ['4F3A', '4F09', '4F3D', '4F4A'], None),
+        ('A80AC0034F3A02C5034F0904C5', '4F3A', [
+            {'link': 1, 'tag': 'C0', 'kind': 'EF.ADN', 'fid': '4F3A', 'sfi': '02'},
+            {'link': 1, 'tag': 'C5', 'kind': 'EF.PBC', 'fid': '4F09', 'sfi': '04'},
+        ], ['4F3A', '4F09'], None),
+        ('A80AC0034F3A02CE034F0904', '4F3A', [
+            {'link': 1, 'tag': 'C0', 'kind': 'EF.ADN', 'fid': '4F3A', 'sfi': '02'},
+            {'link': 1, 'tag': 'CE', 'kind': None, 'fid': '4F09', 'sfi': '04',
+             'raw': '4F0904'},
+        ], ['4F3A'], None),
+        ('A832C0034F3A01C5034F0902C6034F2603C4034F1104C4034F1305'
+         'C4034F1506C3034F1907C9034F2112CA034F5009CC034F5416'
+         'AA0FC7034F4B14C8034F4C15C2034F4A08', '4F3A', [
+            {'link': 1, 'tag': 'C0', 'kind': 'EF.ADN', 'fid': '4F3A', 'sfi': '01'},
+            {'link': 1, 'tag': 'C5', 'kind': 'EF.PBC', 'fid': '4F09', 'sfi': '02'},
+            {'link': 1, 'tag': 'C6', 'kind': 'EF.GRP', 'fid': '4F26', 'sfi': '03'},
+            {'link': 1, 'tag': 'C4', 'kind': 'EF.ANR', 'fid': '4F11', 'sfi': '04'},
+            {'link': 1, 'tag': 'C4', 'kind': 'EF.ANR', 'fid': '4F13', 'sfi': '05'},
+            {'link': 1, 'tag': 'C4', 'kind': 'EF.ANR', 'fid': '4F15', 'sfi': '06'},
+            {'link': 1, 'tag': 'C3', 'kind': 'EF.SNE', 'fid': '4F19', 'sfi': '07'},
+            {'link': 1, 'tag': 'C9', 'kind': 'EF.UID', 'fid': '4F21', 'sfi': '12'},
+            {'link': 1, 'tag': 'CA', 'kind': 'EF.EMAIL', 'fid': '4F50', 'sfi': '09'},
+            {'link': 1, 'tag': 'CC', 'kind': 'EF.PURI', 'fid': '4F54', 'sfi': '16'},
+            {'link': 3, 'tag': 'C7', 'kind': 'EF.AAS', 'fid': '4F4B', 'sfi': '14'},
+            {'link': 3, 'tag': 'C8', 'kind': 'EF.GAS', 'fid': '4F4C', 'sfi': '15'},
+            {'link': 3, 'tag': 'C2', 'kind': 'EF.EXT1', 'fid': '4F4A', 'sfi': '08'},
+        ], ['4F3A', '4F09', '4F26', '4F11', '4F13', '4F15', '4F19',
+            '4F21', '4F50', '4F54', '4F4B', '4F4C', '4F4A'], None),
+    ]
+
+    def test_shared_vectors(self):
+        from simtrace_analyser.decode import _decode_pbr
+        for hx, master, links, files, iap in self.VECTORS:
+            r = _decode_pbr(bytes.fromhex(hx))
+            self.assertEqual(r['master'], master, hx[:20])
+            self.assertEqual(r['links'], links, hx[:20])
+            self.assertEqual(r['files'], files, hx[:20])
+            self.assertEqual(r['iap'], iap, hx[:20])
+
+    def test_truncation_and_aa_fallback_notes(self):
+        from simtrace_analyser.decode import _decode_pbr
+        bad = _decode_pbr(bytes.fromhex('A80AC0034F3A02C5034F0904AA0ACB034F3D07'))
+        self.assertEqual(len(bad['links']), 2)
+        self.assertIn('truncated TLV', bad['note'])
+        aa = _decode_pbr(bytes.fromhex('AA03C0FF01'))
+        self.assertEqual(aa['links'], [
+            {'link': 3, 'tag': 'AA', 'kind': None, 'fid': None,
+             'sfi': None, 'raw': 'C0FF01'}])
+        self.assertIn('not a primitive list', aa['note'])
+        self.assertEqual(_decode_pbr(bytes.fromhex('FFFFFFFF')), {'empty': True})
+
+    def test_unknown_primitive_note(self):
+        from simtrace_analyser.decode import _decode_pbr
+        r = _decode_pbr(bytes.fromhex('A80AC0034F3A02CE034F0904'))
+        self.assertIn('CE', r['note'])
+        self.assertEqual(r['files'], ['4F3A'])
+
+    def test_type3_path_reference_and_unexpected_top_level_raw(self):
+        from simtrace_analyser.decode import _decode_pbr
+        r = _decode_pbr(bytes.fromhex(
+            'A80AC0034F3A02C5034F0904AA07C2054F4A0601FF990100'))
+        self.assertEqual(r['links'][-1], {
+            'link': 3, 'tag': 'C2', 'kind': 'EF.EXT1',
+            'fid': None, 'sfi': None, 'path': '4F4A0601FF',
+            'raw': '4F4A0601FF'})
+        self.assertNotIn('malformed', r['note'])
+        self.assertEqual(r['raw_tlv'], [{'tag': '99', 'value': '00'}])
+
+    def test_adm_key_references(self):
+        from simtrace_analyser.decode import PIN_KEY_REFS
+        self.assertEqual(PIN_KEY_REFS[0x8A], 'ADM6')
+        self.assertEqual(PIN_KEY_REFS[0x8E], 'ADM10')
+
+
+class TestSumeAndMoreRegistrations(unittest.TestCase):
+    def test_sume_vectors(self):
+        from simtrace_analyser.decode import _decode_file_data
+        r = _decode_file_data('6f54', bytes.fromhex('05054D656E75211E020123FFFFFFFF'))
+        self.assertEqual(r['ef'], 'EF_SUME')
+        self.assertEqual(r['title'], 'Menu!')
+        self.assertEqual(r['icon'], '0123')
+        r = _decode_file_data('6f54', bytes.fromhex('050980004D0065006E0075FFFFFFFF'))
+        self.assertEqual(r['title'], 'Menu')
+        self.assertEqual(_decode_file_data('6f54', bytes.fromhex('FFFFFFFF')),
+                         {'empty': True, 'fid': '6f54', 'ef': 'EF_SUME'})
+        # TS 102 222 V17.1.0 §7.1 p. 27 + TS 101 220 Table 7.23: the USIM
+        # Title Text Attribute is 50/D0; unknown tags stay visible raw.
+        r = _decode_file_data('6f54', bytes.fromhex(
+            '0504414243445002AABB990100'))
+        self.assertEqual(r['title'], 'ABCD')
+        self.assertEqual(r['text_attribute'], 'AABB')
+        self.assertEqual(r['raw_tlv'], [{'tag': '99', 'value': '00'}])
+
+    def test_cbmid_locigprs_lnd_registrations(self):
+        from simtrace_analyser.decode import _decode_file_data
+        cbmid = _decode_file_data('6f48', bytes.fromhex('0010FFFF0020'))
+        self.assertEqual(cbmid['ef'], 'EF_CBMID')
+        self.assertEqual(cbmid['message_ids'], [16, 32])
+        # EF.LOCIGPRS is DF_GSM (7F20) 6F53; under DF_TELECOM (7F10) the
+        # same FID is EF.RMA and must not be decoded with the LOCIGPRS layout.
+        loci = _decode_file_data('6f53', bytes.fromhex('1111111122222252f0991d990001'),
+                                 df='7f20')
+        self.assertEqual(loci['ef'], 'EF_LOCIGPRS')
+        self.assertEqual(loci['mcc'], '250')
+        self.assertEqual(loci['mnc'], '99')
+        self.assertIsNone(_decode_file_data(
+            '6f53', bytes.fromhex('0102030405060708090a0b0c0d0e'), df='7f10'))
+        lnd = _decode_file_data('6f44', bytes.fromhex(
+            'ffffffffffffffffffffffffffffffffffffffff04b12143f5ffffffffffffffffff'))
+        self.assertEqual(lnd['ef'], 'EF_LND')
+        self.assertEqual(lnd['number'], '12345')
+
+
+class TestFcpFciExtensions(unittest.TestCase):
+    def test_outer_6f_fci_template(self):
+        from simtrace_analyser.decode import _decode_fcp
+        r = _decode_fcp(bytes.fromhex('6f0d620b82017883022fe280020010'))
+        self.assertEqual(r['template'], 'FCI')
+        self.assertEqual(r['file_id'], '2FE2')
+        self.assertEqual(r['file_size'], 16)
+        # direct children under 6F and a 6F sibling next to a nested 62
+        r = _decode_fcp(bytes.fromhex('6f0b82017883022fe280020010'))
+        self.assertEqual(r['template'], 'FCI')
+        self.assertEqual(r['file_size'], 16)
+        r = _decode_fcp(bytes.fromhex('6f11620b82017883022fe2800200108402aabb'))
+        self.assertEqual(r['template'], 'FCI')
+        self.assertEqual(r['df_name'], 'AABB')
+        self.assertEqual(r['file_size'], 16)
+        # 64 stays FMD, 62 stays FCP
+        self.assertEqual(_decode_fcp(bytes.fromhex('640782017883023f00'))['template'],
+                         'FMD')
+        self.assertEqual(_decode_fcp(bytes.fromhex('620782017883023f00'))['template'],
+                         'FCP')
+
+    def test_a5_wrapper_heuristic(self):
+        from simtrace_analyser.decode import _decode_fcp
+        wrapped = _decode_fcp(bytes.fromhex('a50a82017883023f00800110'))
+        self.assertEqual(wrapped['wrapper'], 'A5')
+        self.assertEqual(wrapped['file_id'], '3F00')
+        self.assertEqual(wrapped['file_size'], 16)
+        # a regular FCP carrying 82/83 must not unwrap its A5
+        normal = _decode_fcp(bytes.fromhex('620c82017883023f00a503800110'))
+        self.assertNotIn('wrapper', normal)
+        self.assertNotIn('file_size', normal)
+
+    def test_ps_template_in_fcp(self):
+        from simtrace_analyser.decode import _decode_fcp
+        fcp = _decode_fcp(bytes.fromhex(
+            '621282017883023f00c60990014083010183010a'))
+        self.assertEqual(fcp['ps_template'], '90014083010183010A')
+        self.assertEqual(fcp['ps_pins'], [
+            {'key_ref': '01', 'name': 'PIN Appl 1', 'enabled': False,
+             'usage': 'always verified'},
+            {'key_ref': '0A', 'name': 'ADM1', 'enabled': True,
+             'usage': 'always verified'},
+        ])
+
+    def test_ps_template_vectors(self):
+        from simtrace_analyser.decode import _decode_ps_template
+        vectors = [
+            ('9001C0830101', '01', True),
+            ('9001C0830101830181', '01', True),
+            ('9001C0830101830181', '81', True),
+            ('9002E000830101830181830182', '82', True),
+            ('90020080830101830181830182830183830184830185830186830187830188',
+             '88', True),
+            ('900140830101950108830181', '01', False),
+            ('900140830101950108830181', '81', True),
+            ('9001C0830101', '81', None),
+            ('830101', '01', None),
+            ('', '01', None),
+            ('9001C0830201', '01', None),
+            ('9001C0830101830181830182830183830184830185830186830187830188',
+             '88', None),
+            ('90016083010183010A830181', '01', False),
+            ('90016083010183010A830181', '0A', True),
+            ('90016083010183010A830181', '81', True),
+            ('90016083010183010A830181', '02', None),
+            ('9001009001C0830101', '01', False),
+            ('8301019001C0', '01', None),
+            ('8301019001C0830181', '81', True),
+            ('9001C083010183010A', '01', True),
+            ('9001C083010183010A', '0A', True),
+            ('9001C083010183010A', '81', None),
+        ]
+        for template, ref, expected in vectors:
+            pins = _decode_ps_template(bytes.fromhex(template))
+            found = [p for p in pins if p['key_ref'] == ref]
+            got = found[0]['enabled'] if found else None
+            self.assertIs(got, expected, f'{template} ref {ref}')
+
+    def test_ps_pin_usage_and_names(self):
+        from simtrace_analyser.decode import _decode_ps_template
+        pins = _decode_ps_template(bytes.fromhex(
+            '9001e083010195010083010f950101830181830182'))
+        self.assertEqual([(p['key_ref'], p['name'], p['enabled'], p['usage'])
+                          for p in pins], [
+            ('01', 'PIN Appl 1', True, 'always verified'),
+            ('0F', 'key ref 0x0F', True, 'verification not used'),
+            ('81', 'Second PIN Appl 1', True, 'usage 0x01'),
+            ('82', 'Second PIN Appl 2', False, 'always verified'),
+        ])
+        # a 95 qualifier applies only to the next 83 reference
+        pins = _decode_ps_template(bytes.fromhex('9001ff950108830101830181'))
+        self.assertEqual([p['usage'] for p in pins], ['verify', 'always verified'])
+
+    def test_existing_get_response_ps_template(self):
+        from simtrace_analyser.decode import decode_message
+        gr = bytes.fromhex(
+            '00C000002962278202782183023F00A50A8001718302F9628701018A01058B032F0601C60990014083010183010A9000')
+        r = decode_message(gr, prev={'ins': 0xA4, 'ins_name': 'SELECT', 'sw1': '61'})
+        resp = r['response']
+        self.assertEqual(resp['ps_template'], '90014083010183010A')
+        self.assertEqual(resp['ps_pins'][0]['enabled'], False)
+        self.assertEqual(resp['ps_pins'][1]['key_ref'], '0A')
+        self.assertEqual(resp['ps_pins'][1]['enabled'], True)
+
+
+class TestGsmSelect(unittest.TestCase):
+    ICCID = '0000000A2FE204000F00FF01060000002F0604'
+    IMSI = '000000096F07040014001401060000002F060C'
+    ARR = '000009342F0604000400FF0106014C002F0601'
+
+    def test_transparent_file(self):
+        from simtrace_analyser.decode import _decode_gsm_select
+        r = _decode_gsm_select(bytes.fromhex(self.ICCID))
+        self.assertEqual(r, {
+            'form': 'gsm', 'type_of_file': 'EF', 'file_size': 10,
+            'file_id': '2FE2', 'file_id_name': 'EF_ICCID',
+            'structure': 'transparent'})
+
+    def test_linear_fixed_file(self):
+        from simtrace_analyser.decode import _decode_gsm_select
+        r = _decode_gsm_select(bytes.fromhex(self.ARR))
+        self.assertEqual(r['form'], 'gsm')
+        self.assertEqual(r['type_of_file'], 'EF')
+        self.assertEqual(r['file_size'], 2356)
+        self.assertEqual(r['file_id'], '2F06')
+        self.assertEqual(r['structure'], 'linear fixed')
+        self.assertEqual(r['record_length'], 76)
+        self.assertEqual(r['num_records'], 31)
+
+    def test_cyclic_file(self):
+        from simtrace_analyser.decode import _decode_gsm_select
+        r = _decode_gsm_select(bytes.fromhex('0000000C6F3904000F00FF01060306'))
+        self.assertEqual((r['structure'], r['record_length'], r['num_records']),
+                         ('cyclic', 6, 2))
+
+    def test_mf_and_df_responses_are_not_ef_responses(self):
+        # TS 51.011 §9.2.1 pp. 23-24: MF/DF bytes 3-4 are unallocated
+        # directory memory, byte 14 file characteristics, byte 15 child DFs.
+        from simtrace_analyser.decode import _decode_gsm_select
+        mf = _decode_gsm_select(bytes.fromhex(
+            '000000103f0001000000000009000205020000010001'))
+        self.assertEqual(mf, {
+            'form': 'gsm', 'type_of_file': 'MF', 'file_id': '3F00',
+            'file_id_name': 'MF', 'free_directory_memory': 16,
+            'file_characteristics': '0x00', 'number_of_child_dfs': 2,
+        })
+        self.assertNotIn('file_size', mf)
+        self.assertNotIn('structure', mf)
+        df = _decode_gsm_select(bytes.fromhex(
+            '000000047f2002000000000007000100'))
+        self.assertEqual(df['type_of_file'], 'DF')
+        self.assertEqual(df['file_id'], '7F20')
+        self.assertEqual(df['free_directory_memory'], 4)
+        self.assertNotIn('structure', df)
+
+    def test_short_response_no_fields(self):
+        from simtrace_analyser.decode import _decode_gsm_select
+        r = _decode_gsm_select(bytes.fromhex('0000'))
+        self.assertEqual(r, {'form': 'gsm'})
+
+    def test_fcp_collision_does_not_hide_sim_select(self):
+        # A valid EF_ARR response whose bytes also look like an FCP tag
+        # stream must decode as the 2G SELECT response, not as an FCI.
+        from simtrace_analyser.decode import _decode_response_for
+        r = _decode_response_for(0xA4, bytes.fromhex(
+            '000001006F0604000400FF0106011000000000'))
+        self.assertEqual(r['form'], 'gsm')
+        self.assertEqual(r['file_id'], '6F06')
+        self.assertEqual(r['file_size'], 256)
+        self.assertEqual(r['structure'], 'linear fixed')
+        self.assertEqual(r['record_length'], 16)
+        self.assertEqual(r['num_records'], 16)
+
+    def test_status_2g_mf_response(self):
+        from simtrace_analyser.decode import decode_message
+        body = bytes.fromhex('000000103f0001000000000009000205020000010001')
+        apdu = bytes.fromhex('a0f2000016') + body + b'\x90\x00'
+        r = decode_message(apdu)
+        self.assertNotIn('length_mismatch', r)
+        self.assertEqual(r['response']['type_of_file'], 'MF')
+        self.assertEqual(r['response']['free_directory_memory'], 16)
+
+    def test_decode_message_get_response_select(self):
+        from simtrace_analyser.decode import decode_message
+        body = bytes.fromhex(self.ICCID)
+        apdu = bytes.fromhex('00c00000%02x' % len(body)) + body + bytes.fromhex('9000')
+        r = decode_message(apdu, prev={'ins': 0xA4, 'ins_name': 'SELECT',
+                                       'sw1': '61'})
+        self.assertEqual(r['response_for'], 'SELECT')
+        self.assertEqual(r['response']['form'], 'gsm')
+        self.assertEqual(r['response']['type_of_file'], 'EF')
+        self.assertEqual(r['response']['file_size'], 10)
+        self.assertEqual(r['response']['file_id'], '2FE2')
+        self.assertEqual(r['response']['structure'], 'transparent')
+        self.assertEqual(r['summary'],
+                         'response for SELECT, EF, transparent, 10 B')
+
+    def test_selection_after_uses_gsm_structure(self):
+        from simtrace_analyser.database import Database
+        db = Database.__new__(Database)
+        d = {'ins_hex': 'c0', 'ins_name': 'GET RESPONSE', 'sw1': '90',
+             'response_for': 'SELECT',
+             'response': {'form': 'gsm', 'type_of_file': 'EF',
+                          'structure': 'linear fixed'}}
+        sel = {'fid': '6f06', 'name': 'EF_ARR', 'structure': None}
+        self.assertEqual(db._selection_after(d, sel)['structure'],
+                         'linear fixed')
+
+    def test_get_response_linear_summary_and_brief(self):
+        from simtrace_analyser.decode import decode_message, _fcp_brief
+        body = bytes.fromhex(self.ARR)
+        apdu = bytes.fromhex('00c00000%02x' % len(body)) + body + bytes.fromhex('9000')
+        r = decode_message(apdu, prev={'ins': 0xA4, 'ins_name': 'SELECT',
+                                       'sw1': '61'})
+        self.assertEqual(r['summary'],
+                         'response for SELECT, EF, linear fixed, 31 rec \u00d7 76 B')
+        self.assertEqual(
+            _fcp_brief({'form': 'gsm', 'type_of_file': 'EF',
+                        'file_id': '2FE2', 'file_id_name': 'EF_ICCID',
+                        'structure': 'transparent', 'file_size': 10}),
+            'FCP of EF_ICCID (EF, transparent, 10 B)')
 
 
 if __name__ == '__main__':

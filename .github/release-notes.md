@@ -9,16 +9,21 @@ The UI is then served at http://127.0.0.1:8081/.  If your system Python is
 externally managed (PEP 668 — common on Arch and Fedora), install into a
 virtual environment first (`python3 -m venv .venv && . .venv/bin/activate`).
 
-**Highlights in 2.7.20**
+**Highlights in 2.8.0**
 
-- Fixes the broken 2.7.19 PWA: a page-size comment lost its `//`, so the
-  inline script failed to parse and no tab worked.  2.7.19 has been
-  withdrawn.
-- Saved sessions load **2,000 messages per page**, so common sessions
-  (923 / 1,810 / 1,991 messages) open in one request instead of stopping at
-  500; larger sessions page as before.
-- Scrolling the APDU list near the bottom loads the next page
-  automatically; the **Load more** button remains as an explicit fallback.
+- Expanded EF content decoding: DF-aware dispatch (SIM EF.SST vs USIM
+  EF.UST, SIM/USIM EF.ECC, SIM/USIM/ISIM EF.AD), new EST/CBMID/LOCIGPRS/
+  LND/SUME/PBR decoders, structured EF.ARR rules, and spec-correct fixes
+  for SMSP, ACC, PLMNwAcT access technology, BDN, HPPLMN, FPLMN, PNN, SPN
+  and UST services 147–150.
+- FCP/FCI decoding now handles the `6F` FCI wrapper and `A5` tolerance,
+  decodes the `C6` PS template/PIN bitmap and decodes 2G SIM SELECT file
+  information.
+- STK/CAT decoding now covers BIP command objects (OPEN/SEND/RECEIVE DATA,
+  channel, bearer, buffer, APN, IPv4/IPv6, transport), GET INKEY/GET INPUT
+  flags and Default Text, Poll Interval Negotiation responses, and
+  TERMINAL RESPONSE additional-information/timer objects; unknown TLVs stay
+  visible raw.
 
 The source archive is the same tree a clone would have: unzip it and run
 `./start.sh` (Linux/macOS) or `start.bat` (Windows).  Direct SIMtrace2 capture

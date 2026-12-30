@@ -1345,13 +1345,43 @@ function responseRows(resp) {
         if (fd.record_length != null) rows.push(['Record length', fd.record_length]);
         if (fd.num_records != null) rows.push(['Records', fd.num_records]);
     }
+    if (resp.form === 'gsm' && !fd) {
+        rows.push(['Format', 'GSM (2G SIM) file information']);
+        if (resp.type_of_file) rows.push(['Type of file', resp.type_of_file]);
+        if (resp.type_of_file === 'MF' || resp.type_of_file === 'DF') {
+            if (resp.free_directory_memory != null) {
+                rows.push(['Free directory memory', resp.free_directory_memory + ' B']);
+            }
+            if (resp.file_characteristics !== undefined) {
+                rows.push(['File characteristics', resp.file_characteristics]);
+            }
+            if (resp.number_of_child_dfs != null) {
+                rows.push(['Child DFs', resp.number_of_child_dfs]);
+            }
+        } else {
+            if (resp.structure) rows.push(['Structure', resp.structure]);
+            if (resp.record_length != null) rows.push(['Record length', resp.record_length]);
+            if (resp.num_records != null) rows.push(['Records', resp.num_records]);
+        }
+    }
     if (resp.file_id) rows.push(['File ID', resp.file_id + (resp.file_id_name ? ' (' + resp.file_id_name + ')' : '')]);
     if (resp.df_name) rows.push(['DF name', resp.df_name]);
     if (resp.sfi) rows.push(['SFI', resp.sfi]);
     if (resp.life_cycle) rows.push(['Life cycle', resp.life_cycle]);
-    if (resp.file_size != null) rows.push(['File Size', resp.file_size + ' B']);
+    if (resp.file_size != null && resp.type_of_file !== 'MF' && resp.type_of_file !== 'DF') {
+        rows.push(['File Size', resp.file_size + ' B']);
+    }
     if (resp.short_ef_id) rows.push(['Short EF ID', resp.short_ef_id]);
     if (resp.channel != null) rows.push(['Assigned channel', resp.channel]);
+    if (resp.ps_template) rows.push(['PS template', resp.ps_template]);
+    if (Array.isArray(resp.ps_pins)) {
+        for (const p of resp.ps_pins) {
+            const state = p.enabled === true ? 'enabled'
+                : p.enabled === false ? 'disabled' : 'unknown';
+            const label = 'PIN ' + p.key_ref + (p.name ? ' ' + p.name : '');
+            rows.push([label, state + (p.usage ? ' — ' + p.usage : '')]);
+        }
+    }
 
     if (resp.type === 'GSM' || resp.type === '3G/EPS/5G') {
         rows.push(['Auth', resp.type + (resp.status ? ' (' + resp.status + ')' : '')]);
@@ -1368,10 +1398,45 @@ function responseRows(resp) {
     }
 
     if (resp.code !== undefined) {
-        rows.push(['Result', resp.code + (resp.name ? ' — ' + resp.name : '')]);
+        let v = resp.code + (resp.name ? ' — ' + resp.name : '');
+        if (resp.additional_info) {
+            const ai = String(resp.additional_info);
+            v += ' · additional info ' + (/^0x/i.test(ai) ? ai : '0x' + ai);
+            if (resp.additional_info_name) v += ' (' + resp.additional_info_name + ')';
+        }
+        rows.push(['Result', v]);
+    } else if (resp.additional_info) {
+        const ai = String(resp.additional_info);
+        rows.push(['Additional info', (/^0x/i.test(ai) ? ai : '0x' + ai) +
+            (resp.additional_info_name ? ' — ' + resp.additional_info_name : '')]);
     }
     if (resp.duration) {
         rows.push(['Duration', resp.duration.value + ' ' + resp.duration.unit]);
+    }
+    if (resp.timer_id !== undefined) {
+        rows.push(['Timer id', typeof resp.timer_id === 'number'
+            ? '0x' + hx(resp.timer_id, 2) : resp.timer_id]);
+    }
+    if (resp.timer_value) rows.push(['Timer value', resp.timer_value]);
+    if (resp.poll_negotiation) {
+        const pn = resp.poll_negotiation;
+        if (pn.result !== undefined || pn.result_name) {
+            let v = '';
+            if (pn.result !== undefined) v += String(pn.result);
+            if (pn.result_name) v += (v ? ' — ' : '') + pn.result_name;
+            rows.push(['Poll negotiation', v]);
+        }
+        if (pn.interval !== undefined && pn.interval !== null) {
+            let v = String(pn.interval);
+            const unitLabel = pn.unit_name != null
+                ? pn.unit_name
+                : (pn.unit !== undefined && pn.unit !== null ? 'unit ' + pn.unit : '');
+            if (unitLabel) v += ' ' + unitLabel;
+            if (pn.seconds !== undefined && pn.seconds !== null) v += ' (' + pn.seconds + ' s)';
+            rows.push(['Poll interval', v]);
+        } else if (pn.seconds !== undefined && pn.seconds !== null) {
+            rows.push(['Poll interval', pn.seconds + ' s']);
+        }
     }
     if (resp.item_identifier !== undefined) {
         rows.push(['Item', resp.item_identifier]);
@@ -1395,7 +1460,7 @@ function responseRows(resp) {
 
     if (!rows.length) return '';
     return `<tr><td class="label" colspan="2" style="padding-top:6px; border-top:1px solid var(--border);">Response</td></tr>` +
-        rows.map(([l, v]) => `<tr><td class="label">${l}</td><td class="value">${v}</td></tr>`).join('');
+        rows.map(([l, v]) => `<tr><td class="label">${escapeHtml(String(l))}</td><td class="value">${escapeHtml(String(v))}</td></tr>`).join('');
 }
 
 function cmdRows(cmd) {
@@ -1463,6 +1528,50 @@ function cmdRows(cmd) {
         rows.push(['Encapsulated', cmd.encapsulated.type]);
     }
     if (cmd.text_note) rows.push(['Text note', cmd.text_note]);
+    if (cmd.default_text !== undefined) rows.push(['Default text', cmd.default_text]);
+    if (cmd.input) {
+        const inp = cmd.input;
+        const parts = [];
+        const kindLabel = inp.kind === 'get_inkey' ? 'GET INKEY'
+            : inp.kind === 'get_input' ? 'GET INPUT'
+            : (inp.kind || 'input');
+        parts.push(kindLabel);
+        const flags = [];
+        if (inp.digits_only) flags.push('digits only');
+        else if (inp.alphabet) flags.push('alphabet set');
+        if (inp.ucs2) flags.push('UCS2');
+        if (inp.yes_no) flags.push('yes/no');
+        if (inp.immediate) flags.push('immediate');
+        if (inp.hidden) flags.push('hidden');
+        if (inp.packed) flags.push('packed');
+        if (inp.help) flags.push('help');
+        if (flags.length) parts.push(flags.join(', '));
+        rows.push(['Input', parts.join(' — ')]);
+    }
+    if (cmd.bip) {
+        const b = cmd.bip;
+        if (b.channel !== undefined) rows.push(['BIP channel', b.channel]);
+        if (b.bearer) rows.push(['BIP bearer', b.bearer]);
+        if (b.buffer_size !== undefined) rows.push(['BIP buffer size', b.buffer_size]);
+        if (b.apn) rows.push(['BIP APN', b.apn]);
+        if (b.other_address) rows.push(['BIP destination', b.other_address]);
+        if (b.transport) {
+            const t = b.transport;
+            const parts = [];
+            if (t.name) parts.push(t.name);
+            if (t.protocol) parts.push(t.protocol);
+            if (t.port !== undefined && t.port !== null) parts.push('port ' + t.port);
+            if (parts.length) rows.push(['BIP transport', parts.join(' · ')]);
+        }
+        if (b.channel_data_length !== undefined) {
+            rows.push(['BIP channel data length', b.channel_data_length]);
+        }
+        if (b.channel_data !== undefined) {
+            const data = String(b.channel_data);
+            rows.push(['BIP channel data',
+                data.length > 120 ? data.slice(0, 120) + '\u2026' : data]);
+        }
+    }
 
     // TERMINAL CAPABILITY (TS 102 221 §11.1.19)
     if (cmd.power_supply) {
@@ -1634,7 +1743,7 @@ function cmdRows(cmd) {
 
     if (!rows.length) return '';
     return `<tr><td class="label" colspan="2" style="padding-top:6px; border-top:1px solid var(--border);">Command</td></tr>` +
-        rows.map(([l, v]) => `<tr><td class="label">${l}</td><td class="value">${v}</td></tr>`).join('');
+        rows.map(([l, v]) => `<tr><td class="label">${escapeHtml(String(l))}</td><td class="value">${escapeHtml(String(v))}</td></tr>`).join('');
 }
 
 function fileRows(f) {
@@ -1656,12 +1765,56 @@ function fileRows(f) {
         if (f.full !== undefined) rows.push(['Full name', f.full]);
         if (f.short !== undefined) rows.push(['Short name', f.short]);
         if (f.number) rows.push(['Number', f.number]);
+        if (f.numbers) rows.push(['Numbers', f.numbers.join(', ')]);
+        if (f.code !== undefined) rows.push(['Code', f.code]);
+        if (f.category) rows.push(['Category', f.category]);
+        if (f.alpha) rows.push(['Alpha', f.alpha]);
         if (f.text) rows.push(['Text', f.text]);
+        if (f.title) rows.push(['Title', f.title]);
+        if (f.text_attribute !== undefined) rows.push(['Text attribute', f.text_attribute]);
+        if (f.icon) rows.push(['Icon', f.icon]);
+        if (f.interval) rows.push(['Interval', f.interval]);
         if (f.ccp !== undefined) rows.push(['CCP', '0x' + hx(f.ccp, 2)]);
         if (f.ext1 !== undefined) rows.push(['Ext1', '0x' + hx(f.ext1, 2)]);
+        if (f.cmi !== undefined) {
+            rows.push(['Comparison method',
+                typeof f.cmi === 'number' ? '0x' + hx(f.cmi, 2) : f.cmi]);
+        }
+        if (f.param_indicators !== undefined) rows.push(['Parameter indicators', f.param_indicators]);
+        if (f.tp_da !== undefined) rows.push(['TP-DA', f.tp_da]);
+        if (f.sca !== undefined) rows.push(['SCA', f.sca]);
+        if (f.tp_pid !== undefined) rows.push(['TP-PID', f.tp_pid]);
+        if (f.tp_dcs !== undefined) rows.push(['TP-DCS', f.tp_dcs]);
+        if (f.tp_vp !== undefined) rows.push(['TP-VP', f.tp_vp]);
         if (f.plmns) rows.push(['PLMNs', f.plmns.map(p => p.mcc + '/' + p.mnc + (p.access_tech ? ' (' + p.access_tech + ')' : '')).join(', ')]);
+        if (f.master) rows.push(['Master EF', f.master]);
+        if (f.iap) rows.push(['IAP EF', f.iap]);
+        if (f.files && f.files.length) rows.push(['Files', f.files.join(', ')]);
+        if (f.links && f.links.length) {
+            for (const l of f.links) {
+                let v = l.kind ? l.kind : 'tag 0x' + (l.tag || '?');
+                if (l.fid) v += ' — ' + l.fid;
+                if (l.sfi) v += ' (SFI ' + l.sfi + ')';
+                if (l.path) v += ' · path ' + l.path;
+                if (l.raw) v += ' · raw ' + l.raw;
+                const label = 'Link ' + (l.link || '?') + (l.tag ? ' · ' + l.tag : '');
+                rows.push([label, v]);
+            }
+        }
+        if (f.note) rows.push(['Note', f.note]);
         if (f.services) {
-            for (const s of f.services) rows.push(['Service ' + s.n, s.name || '']);
+            for (const s of f.services) {
+                let v = s.name || '';
+                if (s.allocated === false) {
+                    v += (v ? ' — ' : '') + 'not allocated';
+                } else if (s.allocated !== undefined || s.activated !== undefined) {
+                    const st = [];
+                    if (s.allocated !== undefined) st.push(s.allocated ? 'allocated' : 'not allocated');
+                    if (s.activated !== undefined) st.push(s.activated ? 'activated' : 'not activated');
+                    v += (v ? ' — ' : '') + st.join(', ');
+                }
+                rows.push(['Service ' + s.n, v]);
+            }
         }
         if (f.applications) {
             for (const a of f.applications) {
@@ -1680,6 +1833,14 @@ function fileRows(f) {
         if (f.access_classes) rows.push(['Access classes', f.access_classes.join(', ')]);
         if (f.phase) rows.push(['Phase', f.phase]);
         if (f.display_condition) rows.push(['Display condition', f.display_condition]);
+        if (f.display_registered_plmn_in_hplmn_or_spdi !== undefined) {
+            rows.push(['Registered PLMN name (HPLMN/SPDI)',
+                f.display_registered_plmn_in_hplmn_or_spdi ? 'yes' : 'no']);
+        }
+        if (f.display_spn_when_not_hplmn_or_spdi !== undefined) {
+            rows.push(['Service provider name (other PLMN)',
+                f.display_spn_when_not_hplmn_or_spdi ? 'yes' : 'no']);
+        }
         if (f.mcc) {
             const parts = ['MCC ' + f.mcc + ' MNC ' + f.mnc];
             if (f.lac) parts.push('LAC ' + f.lac);
@@ -1700,7 +1861,11 @@ function fileRows(f) {
         if (f.uplink_nas_count !== undefined) rows.push(['UpLink NAS count', f.uplink_nas_count]);
         if (f.downlink_nas_count !== undefined) rows.push(['DownLink NAS count', f.downlink_nas_count]);
         if (f.nas_algorithms) rows.push(['NAS algorithms', f.nas_algorithms]);
-        if (f.rules) rows.push(['Rules', f.rules.map(r => r.tag + ' ' + r.hex).join(', ')]);
+        if (f.decoded_rules && f.decoded_rules.length) {
+            for (const r of f.decoded_rules) rows.push(['Access rule', r]);
+        } else if (f.rules) {
+            rows.push(['Rules', f.rules.map(r => r.tag + ' ' + r.hex).join(', ')]);
+        }
         if (f.raw) rows.push(['Data', f.raw]);
         if (f.tpdu) {
             const t = f.tpdu;
@@ -1714,7 +1879,7 @@ function fileRows(f) {
 
     if (!rows.length) return '';
     return `<tr><td class="label" colspan="2" style="padding-top:6px; border-top:1px solid var(--border);">File data</td></tr>` +
-        rows.map(([l, v]) => `<tr><td class="label">${l}</td><td class="value">${v}</td></tr>`).join('');
+        rows.map(([l, v]) => `<tr><td class="label">${escapeHtml(String(l))}</td><td class="value">${escapeHtml(String(v))}</td></tr>`).join('');
 }
 
 function ifaceValue(ifc) {
@@ -3756,7 +3921,7 @@ function onSearchChange() {
 }
 
 // ──────────────────── Versioning ────────────────────
-const PWA_VERSION = '2.7.20';
+const PWA_VERSION = '2.8.0';
 const MIN_SERVER_VERSION = '2.3.0';
 
 function parseVersion(v) {

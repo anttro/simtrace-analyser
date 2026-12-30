@@ -352,6 +352,8 @@ PIN_KEY_REFS = {
     0x81: 'Second PIN Appl 1', 0x82: 'Second PIN Appl 2', 0x83: 'Second PIN Appl 3',
     0x84: 'Second PIN Appl 4', 0x85: 'Second PIN Appl 5', 0x86: 'Second PIN Appl 6',
     0x87: 'Second PIN Appl 7', 0x88: 'Second PIN Appl 8',
+    # TS 102 221 V18.4.0 Table 9.3 pp. 76-77: ADM6-ADM10.
+    0x8A: 'ADM6', 0x8B: 'ADM7', 0x8C: 'ADM8', 0x8D: 'ADM9', 0x8E: 'ADM10',
 }
 
 APDU_SPEC = {
@@ -1223,6 +1225,26 @@ TR_RESULTS = {
 }
 
 
+# Additional information for a Result of '20' (terminal/ME unable to process
+# command).  TS 102 223 V18.3.0 §8.12.2 p. 160 defines 00/01/02/04/05/06/07/
+# 09/0A; 3GPP TS 31.111 V18.12.0 §8.12.2 p. 97 adds 03 (SS transaction) and
+# 08 (USSD transaction).  §8.12.3 pp. 160-161 gives network result '21'
+# additional info: only '00' = no specific cause (others are network causes).
+TR_RESULT_ADD_INFO = {
+    0x00: 'No specific cause can be given',
+    0x01: 'Screen is busy',
+    0x02: 'Terminal currently busy on call',
+    0x03: 'Terminal currently busy on SS transaction',
+    0x04: 'No service',
+    0x05: 'Access control class bar',
+    0x06: 'Radio resource not granted',
+    0x07: 'Not in speech call',
+    0x08: 'Terminal currently busy on USSD transaction',
+    0x09: 'Terminal currently busy on SEND DTMF command',
+    0x0A: 'No NAA active',
+}
+
+
 def _swap_nibbles(h):
     """Swap the nibbles of each hex byte in a hex string."""
     return ''.join(b[1] + b[0] for b in (h[i:i + 2] for i in range(0, len(h), 2)))
@@ -1348,9 +1370,13 @@ def _decode_duration(value):
 def _decode_tr_response(body):
     """Decode the TLVs of a TERMINAL RESPONSE body.
 
-    Returns a dict with the Result (code/name), and any additional
-    information: Duration (0x04), Item Identifier (0x05) and the
-    PROVIDE LOCAL INFORMATION data objects.
+    Returns a dict with the Result (code/name, and Additional information
+    for results '20'/'21' per TS 102 223 V18.3.0 §8.12.0 pp. 158-160 /
+    §8.12.2 p. 160 / §8.12.3 pp. 160-161 and TS 31.111 V18.12.0 §8.12
+    pp. 96-97 / §8.12.2 p. 97), and any additional information: Duration
+    (0x04, §6.8.4 p. 102 / §8.8 p. 157), Item Identifier (0x05), timer
+    identifier/value (0x24/0xA4, 0x25/0xA5, §6.8.0 pp. 101-102, §8.37/
+    §8.38 pp. 173-174) and the PROVIDE LOCAL INFORMATION data objects.
     """
     result = {}
     local = {}
@@ -1360,10 +1386,29 @@ def _decode_tr_response(body):
             result['code'] = f'0x{code:02X}'
             result['name'] = TR_RESULTS.get(code)
             result['raw'] = value.hex().upper()
+            if len(value) > 1:
+                add = value[1]
+                result['additional_info'] = f'0x{add:02X}'
+                if code == 0x20:
+                    name = TR_RESULT_ADD_INFO.get(add)
+                elif code == 0x21:
+                    name = ('No specific cause can be given'
+                            if add == 0x00 else None)
+                else:
+                    name = None
+                if name:
+                    result['additional_info_name'] = name
         elif tag == 0x04:  # Duration (POLL INTERVAL)
             result['duration'] = _decode_duration(value)
         elif tag == 0x05 and value:  # Item Identifier (SELECT ITEM)
             result['item_identifier'] = value[0]
+        elif tag in (0x24, 0xA4) and value:  # Timer identifier (8.37)
+            result['timer_id'] = value[0]
+        elif tag in (0x25, 0xA5):  # Timer value (8.38, 3 bytes hh:mm:ss)
+            if len(value) == 3:
+                tv = _decode_timer_value(value)
+                if tv:
+                    result['timer_value'] = tv
         else:
             info = _decode_local_info(tag, value)
             if info:
@@ -1464,10 +1509,69 @@ def _decode_file_descriptor(value):
     return result
 
 
-def _decode_fcp(data):
-    """Decode an FCP/FCI/FMD template (TS 102 221 §11.1.1.3).
+def _decode_ps_template(value):
+    """Decode a PS template DO (tag C6) value into pin entries.
 
-    SFI (tag 0x88) is resolved per TS 102 221 §11.1.2:
+    TS 102 221 V18.4.0 §11.1.1.4.10 p. 99 / §9.5.2 p. 77: the first '90'
+    is the PS_DO bitmap, followed by repeatable '83' key references, each
+    possibly preceded by a '95' usage qualifier applying to the next
+    reference.  Bit b8 of the PS_DO's first byte is the first reference
+    (MSB-first over the bytes); a reference with no PS_DO or whose bit lies
+    past the PS_DO bytes has enabled=None (the specs define no error case).
+    """
+    ps_do = None
+    pins = []
+    pending_usage = None
+    index = -1
+    for tag, _length, v in parse_tlv(value):
+        if tag == 0x90:
+            if ps_do is None:
+                ps_do = bytes(v)
+            continue
+        if tag == 0x95:
+            pending_usage = v[0] if v else None
+            continue
+        if tag != 0x83 or not v:
+            continue
+        index += 1
+        ref = v[0]
+        if pending_usage is None:
+            usage = 'always verified'
+        elif pending_usage == 0x00:
+            usage = 'verification not used'
+        elif pending_usage & 0x08:
+            usage = 'verify'
+        else:
+            usage = f'usage 0x{pending_usage:02X}'
+        pending_usage = None
+        if ps_do is None:
+            enabled = None
+        else:
+            byte_index = index >> 3
+            if byte_index >= len(ps_do):
+                enabled = None
+            else:
+                bit = 7 - (index & 7)
+                enabled = bool((ps_do[byte_index] >> bit) & 1)
+        pins.append({
+            'key_ref': f'{ref:02X}',
+            'name': PIN_KEY_REFS.get(ref, f'key ref 0x{ref:02X}'),
+            'enabled': enabled,
+            'usage': usage,
+        })
+    return pins
+
+
+def _decode_fcp(data):
+    """Decode an FCP/FCI/FMD template.
+
+    TS 102 221 V18.4.0 §11.1.1.3.0 p. 89 uses the FCP template '62'; the
+    generic ISO/IEC 7816-4:2005 §5.3.3 Table 11 / §5.2.4 item 10 FCI
+    template '6F' may wrap a nested '62'/'64' or carry the data objects
+    directly.  A proprietary 'A5' wrapper is tolerated only when the level
+    has no known FCP DO (80/82/83/84) and the A5 contains them.
+
+    SFI (tag 0x88) is resolved per TS 102 221 §11.1.2 / §11.1.1.4.8 p. 98:
     - length 1 → SFI = value >> 3 (bits b8..b4);
     - length 0 → file does not support SFI;
     - absent   → SFI = 5 LSBs of the FID (only if in range 1..30).
@@ -1475,12 +1579,39 @@ def _decode_fcp(data):
     result = {}
     fid = None
     sfi_seen = False
-    for tag, _length, value in parse_tlv(data):
-        if tag in (0x62, 0x64):  # outer template — recurse
-            inner = _decode_fcp(value)
-            inner['template'] = 'FCP' if tag == 0x62 else 'FMD'
-            result.update(inner)
-        elif tag == 0x82:
+
+    def flatten(items):
+        flat = []
+        template = None
+        for tag, _length, value in items:
+            if tag in (0x62, 0x64, 0x6F):
+                sub, _sub_template = flatten(parse_tlv(value))
+                flat.extend(sub)
+                if tag == 0x6F:
+                    template = 'FCI'
+                elif template is None:
+                    template = 'FCP' if tag == 0x62 else 'FMD'
+            else:
+                flat.append((tag, value))
+        return flat, template
+
+    flat, template = flatten(parse_tlv(data))
+    # Tolerate an A5 proprietary wrapper when the top level has no known FCP
+    # data object and A5 contains them.
+    if not any(t in (0x80, 0x82, 0x83, 0x84) for t, _v in flat):
+        for t, v in flat:
+            if t == 0xA5:
+                inner = parse_tlv(v)
+                if any(tt in (0x80, 0x82, 0x83, 0x84)
+                       for tt, _ll, _vv in inner):
+                    flat = [(tt, vv) for tt, _ll, vv in inner]
+                    result['wrapper'] = 'A5'
+                break
+    if template:
+        result['template'] = template
+
+    for tag, value in flat:
+        if tag == 0x82:
             result['file_descriptor'] = _decode_file_descriptor(value)
         elif tag == 0x83:
             fid = value.hex().upper()
@@ -1508,6 +1639,9 @@ def _decode_fcp(data):
             result['security_attr_compact'] = value.hex().upper()
         elif tag == 0xAB:
             result['security_attr_template'] = value.hex().upper()
+        elif tag == 0xC6:
+            result['ps_template'] = value.hex().upper()
+            result['ps_pins'] = _decode_ps_template(value)
     if not sfi_seen and fid:
         # TS 102 221 §11.1.1.4.8: without the '88' DO the SFI is the file
         # identifier's five least-significant bits — an EF rule; a DF/ADF's
@@ -1516,6 +1650,64 @@ def _decode_fcp(data):
         if ft != 'DF or ADF':
             sfi = int(fid, 16) & 0x1F
             result['sfi'] = sfi if 1 <= sfi <= 30 else None
+    return result
+
+
+# TS 51.011 V4.15.0 §9.3 p. 30 — 2G SIM file type and EF structure codes.
+_GSM_FILE_TYPES = {0x01: 'MF', 0x02: 'DF', 0x04: 'EF'}
+_GSM_STRUCTURES = {
+    0x00: 'transparent',
+    0x01: 'linear fixed',
+    0x03: 'cyclic',
+}
+
+
+def _looks_like_gsm_select(data):
+    """True for a TS 51.011 §9.2.1 SELECT response (bytes 1-2 RFU=00 00,
+    byte 7 Type of File 01 MF / 02 DF / 04 EF)."""
+    return bool(data) and len(data) >= 14 and data[0] == 0x00 and data[1] == 0x00 \
+        and data[6] in _GSM_FILE_TYPES
+
+
+def _decode_gsm_select(data):
+    """Decode a 2G SIM SELECT response (TS 51.011 V4.15.0 §9.2.1 pp. 23-26,
+    §9.3 p. 30).
+
+    Byte 7 is the type of file: 01 MF, 02 DF, 04 EF.  MF/DF responses carry
+    the unallocated directory memory in bytes 3-4, file characteristics in
+    byte 14 (GSM specific data) and the number of child DFs in byte 15 —
+    they have no EF structure or record length.  EF responses carry file
+    size in bytes 3-4, structure in byte 14 and record length in byte 15.
+    """
+    result = {'form': 'gsm'}
+    if not data or len(data) < 14:
+        return result
+    type_code = data[6]
+    result['type_of_file'] = _GSM_FILE_TYPES.get(
+        type_code, f'0x{type_code:02X}')
+    fid = data[4:6].hex().upper()
+    result['file_id'] = fid
+    if fid.lower() in KNOWN_FIDS:
+        result['file_id_name'] = KNOWN_FIDS[fid.lower()]
+    if type_code in (0x01, 0x02):  # MF / DF
+        result['free_directory_memory'] = int.from_bytes(data[2:4], 'big')
+        result['file_characteristics'] = f'0x{data[13]:02X}'
+        if len(data) >= 15:
+            result['number_of_child_dfs'] = data[14]
+        return result
+    if type_code != 0x04:  # 00 RFU / unknown — keep only the header facts
+        return result
+    size = int.from_bytes(data[2:4], 'big')
+    result['file_size'] = size
+    structure = _GSM_STRUCTURES.get(data[13])
+    if structure:
+        result['structure'] = structure
+    if structure in ('linear fixed', 'cyclic') and len(data) >= 15:
+        record_len = data[14]
+        if record_len > 0:
+            result['record_length'] = record_len
+            if size % record_len == 0:
+                result['num_records'] = size // record_len
     return result
 
 
@@ -1565,7 +1757,12 @@ def _decode_auth(data):
 
 def _decode_response_for(ins, data):
     """Decode response data using the command identified by INS."""
-    if ins == 0xA4:  # SELECT → FCP/FCI template
+    if ins == 0xA4:  # SELECT → FCP/FCI template, or 2G SIM file information
+        # A 2G response starts 00 00 (RFU) + type-of-file byte 7; check it
+        # before _decode_fcp, whose bare-DO path can otherwise match
+        # coincidental tag bytes inside the fixed layout.
+        if _looks_like_gsm_select(data):
+            return _decode_gsm_select(data)
         return _decode_fcp(data)
     if ins in (0x88, 0x89):  # AUTHENTICATE → SRES/Kc or RES/CK/IK
         return _decode_auth(data)
@@ -1627,10 +1824,19 @@ LOCATION_STATUS = {
 }
 
 
+# TS 102 223 V18.3.0 §8.97 p. 200 — Poll Interval Negotiation result.
+POLL_NEGOTIATION_RESULTS = {
+    0x00: 'accepted',
+    0x01: 'rejected',
+    0x02: 'modified',
+}
+
+
 # TS 102 223 §8.7 device identity coding (summary per UICC_SPECS.md §6.2)
 _DEVICE_ID_RANGES = [
     (0x10, 0x17, lambda v: f'Card reader {v - 0x10}'),
-    (0x21, 0x27, lambda v: f'Channel {v - 0x21}'),
+    # TS 102 223 V18.3.0 §8.7 p. 156: values 21-27 mean channel 1-7.
+    (0x21, 0x27, lambda v: f'Channel {v - 0x20}'),
     (0x31, 0x3F, lambda v: f'eCAT client {v - 0x30}'),
 ]
 _DEVICE_IDS = {
@@ -1731,6 +1937,8 @@ def _decode_gsm7(data, num_chars):
         else:
             text.append(GSM7_ALPHABET[s] if s < len(GSM7_ALPHABET) else '?')
             i += 1
+    # A trailing <CR> is real data here: the padding-CR removal rule is
+    # TS 23.038 V18.0.0 §6.1.2.3.1 (USSD), not §6.1.2.1.1 (SMS packing).
     return ''.join(text)
 
 
@@ -2360,6 +2568,13 @@ def _decode_envelope(body):
         if tag == 0xD6:  # EVENT DOWNLOAD
             if base == _P_EVENT_LIST and v:
                 result['events'] = [EVENT_TYPES.get(e, f'0x{e:02X}') for e in v]
+                result['event_codes'] = list(v)
+            elif base == _P_DURATION:
+                d = _decode_duration(v)
+                if d:
+                    result['duration'] = d
+                else:
+                    raw_tlv.append({'tag': f'{base:02X}', 'value': v.hex().upper()})
             elif base == _P_LOCATION_STATUS:
                 if v:
                     result['location_status'] = LOCATION_STATUS.get(v[0], f'0x{v[0]:02X}')
@@ -2441,6 +2656,62 @@ def _decode_envelope(body):
     return result
 
 
+def _decode_poll_negotiation(data):
+    """Decode the Poll Interval Negotiation ENVELOPE response data.
+
+    TS 102 223 V18.3.0 §7.5.22.1 p. 140 / §7.5.22.2 p. 141: the terminal
+    proposes a poll interval (event 0x1C, §8.25 pp. 168-169) and the UICC
+    answers with the Poll Interval Negotiation result (§8.97 p. 200:
+    '00' accepted, '01' rejected, '02' modified) plus an optional Duration
+    (§8.8 p. 157, tag 04/84).  An empty response means "accepted"
+    (§7.5.22.2 p. 141).  Tags per TS 101 220 V18.3.0 Table 7.23 p. 19
+    (result 11/91, duration 04/84); CR-set and plain forms are both accepted.
+    """
+    if not data:
+        return {'result': 0x00, 'result_name': 'accepted',
+                'unit': None, 'interval': None, 'seconds': None}
+    try:
+        tlvs = parse_tlv(data)
+    except Exception:
+        return None
+    if not tlvs:
+        return None
+    result_code = None
+    duration = None
+    for tag, length, value in tlvs:
+        base = tag & 0x7F
+        if base == 0x11:  # Result tag 11/91
+            if length < 1 or not value:
+                return None
+            result_code = value[0]
+        elif base == 0x04:  # Duration tag 04/84
+            if length < 2 or len(value) < 2:
+                return None
+            duration = value[:2]
+    if result_code is None:
+        return None
+    out = {
+        'result': result_code,
+        'result_name': POLL_NEGOTIATION_RESULTS.get(result_code, 'unknown'),
+        'unit': None,
+        'interval': None,
+        'seconds': None,
+    }
+    if duration is not None:
+        unit, interval = duration[0], duration[1]
+        out['unit'] = unit
+        out['interval'] = interval
+        out['unit_name'] = _TIME_UNITS.get(unit, f'unit 0x{unit:02X}')
+        if unit == 0x00:  # minutes
+            out['seconds'] = interval * 60
+        elif unit == 0x01:  # seconds
+            out['seconds'] = interval
+        elif unit == 0x02:  # tenths of seconds
+            out['seconds'] = (interval // 10 if interval % 10 == 0
+                              else interval / 10)
+    return out
+
+
 # ──────────────────── Proactive command-body decoder ────────────────────
 
 # TS 102 223 §6.6 data-object tags (base value; comprehension bit masked off)
@@ -2470,6 +2741,33 @@ _P_LOCATION_STATUS = 0x1B
 _P_TRANSACTION_ID = 0x1C
 _P_TIMER_ID = 0x24
 _P_TIMER_VALUE = 0x25
+# TS 101 220 V18.3.0 Table 7.23 pp. 19-20: Default Text is 17/97.
+# 1D/9D (and so 9D) is a different, reserved-for-3GPP object, NOT Default Text.
+_P_DEFAULT_TEXT = 0x17
+# TS 102 223 V18.3.0 BIP data objects (§8.52-8.59 pp. 178-182, §8.70 p. 189;
+# TS 31.111 V18.12.0 §8.61 p. 116) and TS 101 220 V18.3.0 Table 7.23
+# pp. 19-22 tags (base values; CR form = +0x80).
+_P_BEARER_DESC = 0x35
+_P_CHANNEL_DATA = 0x36
+_P_CHANNEL_DATA_LENGTH = 0x37
+_P_CHANNEL_STATUS = 0x38
+_P_BUFFER_SIZE = 0x39
+_P_TRANSPORT_LEVEL = 0x3C
+_P_OTHER_ADDRESS = 0x3E
+_P_NETWORK_ACCESS_NAME = 0x47
+
+# TS 102 223 V18.3.0 §6.6.27-6.6.31 pp. 90-95 — the five BIP commands.
+_BIP_COMMAND_TYPES = {0x40, 0x41, 0x42, 0x43, 0x44}
+
+# TS 102 223 V18.3.0 §8.59 pp. 181-182 — transport protocol type.
+_BIP_TRANSPORT_PROTOCOLS = {
+    0x01: 'UDP client, remote',
+    0x02: 'TCP client, remote',
+    0x03: 'TCP server',
+    0x04: 'UDP client, local',
+    0x05: 'TCP client, local',
+    0x06: 'direct communication channel',
+}
 
 # Commands whose payload is defined as a Text String (GSM 11.14 / TS 102 223):
 # DISPLAY TEXT, GET INKEY, GET INPUT, SET UP IDLE MODE TEXT.  Used for a
@@ -2478,24 +2776,119 @@ _P_TIMER_VALUE = 0x25
 _TEXT_STRING_COMMANDS = {0x21, 0x22, 0x23, 0x28}
 
 
+def _decode_bip_apn(value):
+    """Tolerant Network Access Name (0x47) decode.
+
+    TS 102 223 V18.3.0 §8.70 p. 189 leaves the coding to the access
+    technologies and TS 31.111 V18.12.0 §8.61 p. 116 defers to TS 23.003.
+    That clause is not in the pinned corpus, so this is a guarded fallback:
+    a reference trace carries a leading non-printable byte (0x07) before the
+    printable ASCII APN; accept that prefix or all-printable ASCII.  Any
+    other value returns None so the caller keeps tag 0x47 in raw_tlv.
+    """
+    if not value:
+        return None
+
+    def printable(b):
+        return 0x20 <= b <= 0x7E
+
+    if len(value) >= 2 and value[0] < 0x20 and all(printable(b) for b in value[1:]):
+        return value[1:].decode('ascii')
+    if all(printable(b) for b in value):
+        return value.decode('ascii')
+    return None
+
+
+def _decode_bip_other_address(value):
+    """Decode an Other Address (0x3E) value.
+
+    TS 102 223 V18.3.0 §8.58 p. 181 defines only type 0x21 = IPv4 address
+    (4 octets) and 0x57 = IPv6 address (16 octets); other type values are
+    reserved, so e.g. 0xF0 is not decoded (no pinned clause defines it).
+    IPv6 groups are emitted as colon-separated lowercase hex without
+    compression, matching the reference format (e.g. 2001:db8:0:0:0:0:0:1).
+    A truncated/unknown value returns None so the caller keeps tag 0x3E.
+    """
+    if not value:
+        return None
+    typ = value[0]
+    if typ == 0x21 and len(value) >= 5:
+        return '.'.join(str(b) for b in value[1:5])
+    if typ == 0x57 and len(value) >= 17:
+        return ':'.join('%x' % int.from_bytes(value[i:i + 2], 'big')
+                        for i in range(1, 17, 2))
+    return None
+
+
+def _decode_bip_transport(value):
+    """Decode a UICC/terminal interface transport level (0x3C) value.
+
+    TS 102 223 V18.3.0 §8.59 pp. 181-182: protocol type byte + 2-octet
+    big-endian port number.
+    """
+    if len(value) < 3:
+        return None
+    proto = value[0]
+    return {
+        'protocol': proto,
+        'name': _BIP_TRANSPORT_PROTOCOLS.get(proto, f'protocol 0x{proto:02X}'),
+        'port': int.from_bytes(value[1:3], 'big'),
+    }
+
+
+def _proactive_inner(body):
+    """Return the TLV list inside a D0 proactive-command template.
+
+    The walk is not clipped to the D0 declared length (the same guarded
+    tolerance simple uses): a trace whose template length is off by a couple
+    of bytes still delivers all its objects, and parse_tlv stops at a
+    truncated TLV.  A D0 embedded after another TLV keeps the old lookup.
+    """
+    if not body:
+        return None
+    if body[0] != 0xD0:
+        for tag, _length, value in parse_tlv(body):
+            if tag == 0xD0:
+                return parse_tlv(value)
+        return None
+    if len(body) < 2:
+        return None
+    i = 1
+    length = body[i]
+    i += 1
+    if length & 0x80:
+        n = length & 0x7F
+        if n == 0 or i + n > len(body):
+            return None
+        i += n
+    return parse_tlv(body[i:])
+
+
 def _decode_proactive(body):
     """Decode a FETCH proactive command body (D0 TLV) into a dict.
 
     Unwraps the D0 BER-TLV and decodes the command's data objects,
     dispatching on the Type of Command from the Command Details (0x81).
+    The command type/qualifier are resolved first so BIP objects
+    (TS 102 223 V18.3.0 §6.6.27-6.6.31 pp. 90-95; object tags per
+    TS 101 220 V18.3.0 Table 7.23 pp. 19-22) decode regardless of TLV order.
     """
-    if not body:
-        return None
-    inner = None
-    for tag, _length, value in parse_tlv(body):
-        if tag == 0xD0:
-            inner = parse_tlv(value)
-            break
+    inner = _proactive_inner(body)
     if inner is None:
         return None
 
     cmd_type = None
     qualifier = None
+    for tag, _length, value in inner:
+        if (tag & 0x7F) == _P_CMD_DETAILS and len(value) >= 2:
+            cmd_type = value[1]
+            if len(value) >= 3:
+                qualifier = value[2]
+    if cmd_type is None:
+        return None
+
+    bip_cmd = cmd_type in _BIP_COMMAND_TYPES
+    bip = {}
     result = {}
     items = []
     file_list = []
@@ -2507,15 +2900,17 @@ def _decode_proactive(body):
     for tag, _length, value in inner:
         base = tag & 0x7F
         if base == _P_CMD_DETAILS and len(value) >= 2:
-            cmd_type = value[1]
-            if len(value) >= 3:
-                qualifier = value[2]
-        elif base == _P_ALPHA_ID and value:
+            continue
+        if base == _P_ALPHA_ID and value:
             result['title'] = _decode_annex_a(value)
         elif base == _P_TEXT_STRING:
             result['text'] = _decode_dcs_text(value)
             result.pop('text_note', None)  # compliant TLV wins over quirk note
             text_seen = True
+        elif base == _P_DEFAULT_TEXT:
+            # TS 102 223 V18.3.0 §8.23 p. 167: same coding as Text String
+            # (§8.15 pp. 163-164).
+            result['default_text'] = _decode_dcs_text(value)
         elif base == _P_ITEM and len(value) >= 2:
             items.append({'id': value[0], 'text': _decode_annex_a(value[1:])})
         elif base == _P_SMS_TPDU and value:
@@ -2552,6 +2947,55 @@ def _decode_proactive(body):
             aid = value.hex().upper()
         elif base == _P_DEVICE_IDS and len(value) >= 2:
             result['device_ids'] = _decode_device_ids(value)
+            # TS 102 223 V18.3.0 §8.7 p. 156: destination '21'-'27' is
+            # channel 1..7; dst & 0x07 yields the channel identifier.
+            if bip_cmd and 0x21 <= value[1] <= 0x27:
+                bip['channel'] = value[1] & 0x07
+        elif bip_cmd and base == _P_BEARER_DESC:
+            # §8.52 p. 178 — first octet is the bearer type; remaining
+            # octets are bearer parameters (kept raw when present).
+            if value:
+                bip['bearer'] = f'0x{value[0]:02X}'
+                if len(value) > 1:
+                    bip['bearer_raw'] = value.hex().upper()
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif bip_cmd and base == _P_BUFFER_SIZE:
+            # §8.55 p. 179 — 2-octet buffer size.
+            if len(value) >= 2:
+                bip['buffer_size'] = int.from_bytes(value[:2], 'big')
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif bip_cmd and base == _P_NETWORK_ACCESS_NAME:
+            apn = _decode_bip_apn(value)
+            if apn is not None:
+                bip['apn'] = apn
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif bip_cmd and base == _P_OTHER_ADDRESS:
+            addr = _decode_bip_other_address(value)
+            if addr is not None:
+                bip['other_address'] = addr
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif bip_cmd and base == _P_TRANSPORT_LEVEL:
+            transport = _decode_bip_transport(value)
+            if transport is not None:
+                bip['transport'] = transport
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif bip_cmd and base == _P_CHANNEL_DATA:
+            # §8.53 p. 179 — binary channel data string.
+            bip['channel_data'] = value.hex().upper()
+        elif bip_cmd and base == _P_CHANNEL_DATA_LENGTH:
+            # §8.54 p. 179 — one octet.
+            if len(value) >= 1:
+                bip['channel_data_length'] = value[0]
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif bip_cmd and base == _P_CHANNEL_STATUS:
+            # §8.56 pp. 179-180 — binary channel status, kept visible.
+            raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
         else:
             raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
 
@@ -2564,8 +3008,34 @@ def _decode_proactive(body):
             # §8.24 requires X = number of items; keep unexpected lists raw.
             raw_tlv.append({'tag': '18', 'value': next_actions_hex})
 
-    if cmd_type is None:
-        return None
+    if qualifier is not None:
+        q = qualifier
+        if cmd_type == 0x22:
+            # GET INKEY (TS 102 223 V18.3.0 §6.6.2 p. 81; qualifier bits
+            # §8.6 pp. 151-152): b3=1 disables the b1/b2 character-set bits
+            # and requests Yes/No; b4 immediate digit response; b8 help.
+            result['input'] = {
+                'kind': 'get_inkey',
+                'alphabet': bool(q & 0x01) and not bool(q & 0x04),
+                'digits_only': (not (q & 0x01)) and not bool(q & 0x04),
+                'ucs2': bool(q & 0x02) and not bool(q & 0x04),
+                'yes_no': bool(q & 0x04),
+                'immediate': bool(q & 0x08),
+                'help': bool(q & 0x80),
+            }
+        elif cmd_type == 0x23:
+            # GET INPUT (TS 102 223 V18.3.0 §6.6.3 pp. 82-83; qualifier
+            # bits §8.6 pp. 151-152): b3 hidden input, b4 SMS packed.
+            result['input'] = {
+                'kind': 'get_input',
+                'alphabet': bool(q & 0x01),
+                'digits_only': not bool(q & 0x01),
+                'ucs2': bool(q & 0x02),
+                'hidden': bool(q & 0x04),
+                'packed': bool(q & 0x08),
+                'help': bool(q & 0x80),
+            }
+
     if 0xF0 <= cmd_type <= 0xFE:  # TS 102 223 §9.4 — reserved for proprietary use
         result['type'] = f'Proprietary (0x{cmd_type:02X})'
     else:
@@ -2579,6 +3049,8 @@ def _decode_proactive(body):
         result['aid'] = aid
     if items:
         result['items'] = items
+    if bip_cmd:
+        result['bip'] = bip
     if raw_tlv:
         result['raw_tlv'] = raw_tlv
     return result
@@ -2802,7 +3274,8 @@ def _decode_terminal_capability(data):
 # server's selection tracking).  Sourced from pySim (TS 51.011 SIM, TS 31.102
 # USIM, TS 31.103 ISIM).
 
-# USIM Service Table (TS 31.102) — service n ↔ bit (n-1)
+# USIM Service Table (TS 31.102 V18.10.0 §4.2.8 pp. 32-36) — service n ↔
+# bit (n-1)
 UST_SERVICES = {
     1: 'Local Phone Book', 2: 'Fixed Dialling Numbers (FDN)', 3: 'Extension 2',
     4: 'Service Dialling Numbers (SDN)', 5: 'Extension3', 6: 'Barred Dialling Numbers (BDN)',
@@ -2864,6 +3337,9 @@ UST_SERVICES = {
     142: '5G NSWO support', 143: 'PWS configuration for SNPN in USIM',
     144: 'Multiplier Coefficient for Higher Priority PLMN search via NG-RAN satellite access',
     145: 'K_AUSF derivation configuration', 146: 'Network Identifier for SNPN (NID)',
+    147: '5MBS UE pre-configuration',
+    148: "UE configured for using 'Operator controlled signal threshold per access technology'",
+    149: 'A2X', 150: 'IMS Data Channel Indication',
 }
 
 # SIM Service Table (TS 51.011)
@@ -2903,6 +3379,14 @@ IST_SERVICES = {
     21: 'MuD and MiD configuration data', 22: 'IMS Data Channel indication',
 }
 
+# Enabled Services Table (TS 31.102 §4.2.47 pp. 65-66): the enabled subset
+# of the USIM services.
+EST_SERVICES = {
+    1: 'Fixed Dialling Numbers (FDN)',
+    2: 'Barred Dialling Numbers (BDN)',
+    3: 'APN Control List (ACL)',
+}
+
 _PHASE_NAMES = {0x00: 'phase 1', 0x02: 'phase 2', 0x03: 'phase 2 and higher'}
 
 
@@ -2914,6 +3398,28 @@ def _decode_service_table(raw, table):
                 n = i * 8 + bit + 1
                 flags.append({'n': n, 'name': table.get(n)})
     return {'services': flags}
+
+
+def _decode_sst(raw, p1=None):
+    """SIM Service Table (TS 51.011 §10.3.7 pp. 40-41): two bits per
+    service, four services per byte.  The first bit of each pair
+    (b1/b3/b5/b7) is allocated, the second (b2/b4/b6/b8) activated."""
+    services = []
+    for i, b in enumerate(raw):
+        for pair in range(4):
+            n = i * 4 + pair + 1
+            allocated = bool(b & (1 << (pair * 2)))
+            # TS 51.011 §10.3.7 p. 41: when the first bit is 0 (service not
+            # allocated), the second bit has no meaning.
+            activated = allocated and bool(b & (1 << (pair * 2 + 1)))
+            if allocated or bool(b & (1 << (pair * 2 + 1))):
+                services.append({
+                    'n': n,
+                    'name': SST_SERVICES.get(n, 'RFU'),
+                    'allocated': allocated,
+                    'activated': activated,
+                })
+    return {'services': services}
 
 
 def _decode_imsi(raw, p1=None):
@@ -2977,25 +3483,34 @@ def _looks_like_ber_tlv(data):
     return header + length >= len(data) - 1
 
 
-def _decode_adn(raw, p1=None):
-    """ADN-format record: alpha + len_bcd + TON/NPI + number + CCP + ext1."""
+def _decode_adn(raw, p1=None, layout=14):
+    """ADN-format record: alpha + len_bcd + TON/NPI + number + CCP + ext1.
+
+    *layout* 15 is the EF.BDN layout (TS 51.011 §10.5.13 p. 101): the
+    X+14 byte is the EXT4 record identifier and X+15 the Comparison Method
+    Pointer to EF.CMI (kept as ``cmi`` when not 0xFF).
+    """
+    L = 15 if layout == 15 else 14
     if not raw or all(b == 0xff for b in raw):
         return {'empty': True}
-    if len(raw) < 14:
+    if len(raw) < L:
         return {'raw': raw.hex().upper()}
-    alpha = raw[:-14].rstrip(b'\xff')
+    alpha = raw[:-L].rstrip(b'\xff')
     # If the alpha is not text (e.g. BER-TLV), show raw hex instead.
     if alpha and _looks_like_ber_tlv(alpha):
         return {'raw': raw.hex().upper()}
     name = _decode_annex_a(alpha) if alpha else ''
-    number = _decode_bcd_address(raw[-13:-2])
-    ccp = raw[-2]
-    ext1 = raw[-1]
+    base = len(raw) - L
+    number = _decode_bcd_address(raw[base + 1:base + 12])
+    ccp = raw[base + 12]
+    ext1 = raw[base + 13]
     out = {'name': name, 'number': number}
     if ccp != 0xff:
         out['ccp'] = ccp
     if ext1 != 0xff:
         out['ext1'] = ext1
+    if L == 15 and raw[base + 14] != 0xff:
+        out['cmi'] = raw[base + 14]
     return out
 
 
@@ -3046,6 +3561,29 @@ def _decode_plmn_list(raw, p1=None):
     return {'plmns': entries}
 
 
+def _decode_fplmn(raw, p1=None):
+    """EF.FPLMN (TS 31.102 §4.2.16 pp. 40-41 / TS 51.011 §10.3.16):
+    3-byte PLMN entries; an all-FF slot anywhere is skipped, not a
+    terminator (the list may have holes)."""
+    entries = []
+    for i in range(0, len(raw) - 2, 3):
+        chunk = raw[i:i + 3]
+        if all(b == 0xff for b in chunk):
+            continue
+        plmn = _decode_plmn(chunk)
+        if plmn:
+            entries.append(plmn)
+    return {'plmns': entries}
+
+
+def _decode_hpplmn(raw, p1=None):
+    """EF.HPPLMN (TS 31.102 §4.2.6 pp. 29-30): 1-byte time-interval
+    multiplier (the scale depends on the radio technology)."""
+    if not raw:
+        return {'raw': raw.hex().upper()}
+    return {'interval': f'0x{raw[0]:02X}'}
+
+
 def _decode_plmn_wact(raw, p1=None):
     """PLMN selector with Access Technology (TS 51.011 §10.3.35): 5-byte entries.
 
@@ -3091,12 +3629,14 @@ def _decode_plmn_act(u16):
     elif e == 0x6000:
         techs.add('E-UTRAN WB-S1')
     g = u16 & 0x008C
+    # TS 31.102 §4.2.5 Table 4.2.5.2 pp. 28-29: EC-GSM-IoT only is b8,
+    # b4 and b3 set -> second octet 0x88 (the old 0x86 was wrong).
     if g in (0x0080, 0x008C):
         techs.add('GSM')
         techs.add('EC-GSM-IoT')
     elif g == 0x0084:
         techs.add('GSM')
-    elif g == 0x0086:
+    elif g == 0x0088:
         techs.add('EC-GSM-IoT')
     return sorted(techs)
 
@@ -3150,19 +3690,147 @@ def _decode_eap_template(value):
     return {}
 
 
+# ISO/IEC 7816-4:2005 §5.4.3.2 Tables 21-23 (AM_DO / SC_DO coding),
+# TS 102 221 §9.2.4/.6/.7 (ARC/ARR access rules); INCREASE/RESIZE ride the
+# AM_DO 0x84 form per TS 102 221 §11.1.8 / TS 102 222 §6.10.1.
+_FCP_ARR_AM_BITS = (
+    (0x40, 'DELETE (self)'),
+    (0x20, 'TERMINATE EF / TERMINATE DF'),
+    (0x10, 'ACTIVATE'),
+    (0x08, 'DEACTIVATE'),
+    (0x04, 'WRITE/APPEND (EF) / CREATE FILE DF (DF)'),
+    (0x02, 'UPDATE/ERASE (EF) / CREATE FILE EF (DF)'),
+    (0x01, 'READ/SEARCH (EF) / DELETE FILE child (DF)'),
+)
+
+
+def _arr_am_label(am):
+    """Access-mode bit label (ISO/IEC 7816-4:2005 §5.4.3.2 Table 21;
+    TS 102 221 §9.2.4): bits 7-4 are proprietary when b8 is set."""
+    if am & 0x80:
+        low = [label for bit, label in _FCP_ARR_AM_BITS
+               if (bit & 0x07) and (am & bit)]
+        return 'bits 7-4 proprietary' + (
+            ' + ' + ' + '.join(low) if low else '')
+    ops = [label for bit, label in _FCP_ARR_AM_BITS if am & bit]
+    return ' + '.join(ops) if ops else 'no operations'
+
+
+def _arr_am_do(tag, value):
+    """One AM_DO rule label, or None for an SC_DO (ISO/IEC 7816-4:2005
+    §5.4.3.2 Table 21; INCREASE/RESIZE per TS 102 221 §11.1.8 and
+    TS 102 222 §6.10.1)."""
+    if tag == 0x80 and value:
+        return f'AM 0x{value.hex().upper()} ({_arr_am_label(value[0])})'
+    if tag == 0x84:
+        ins = value[-1] if value else 0
+        if ins == 0x32:
+            return 'INCREASE (AM_DO 0x84, INS 0x32)'
+        if ins == 0xD4:
+            return 'RESIZE FILE (AM_DO 0x84, INS 0xD4)'
+        return f'AM_DO 0x84 (INS 0x{ins:02X})'
+    if 0x81 <= tag <= 0x8F:
+        return f'command description 0x{tag:02X} ({value.hex().upper()})'
+    if tag == 0x9C:
+        return f'proprietary state machine ({value.hex().upper()})'
+    return None
+
+
+def _arr_sc(tag, value):
+    """One SC_DO condition label (ISO/IEC 7816-4:2005 §5.4.3.2 Table 23;
+    TS 102 221 §9.2.7 Annex E.3).
+
+    A7 (NOT) is defined by ISO/IEC 7816-4; TS 102 222 §6.10.1 / TS 102 221
+    §9.2.4 explicitly name only the OR (A0) and AND (AF) templates, so the
+    A7 label says ``NOT (ISO 7816-4)`` rather than overclaiming UICC text."""
+    if tag == 0x90:
+        return 'always'
+    if tag == 0x97:
+        return 'never'
+    if tag == 0x9E:
+        return 'security condition 0x' + value.hex().upper()
+    if tag == 0xA4:
+        ref = None
+        uq = None
+        for t, _length, v in parse_tlv(value):
+            if t == 0x83 and v:
+                ref = v[0]
+            elif t == 0x95 and v:
+                uq = v[0]
+        s = 'PIN' if ref is None else PIN_KEY_REFS.get(
+            ref, f'key ref 0x{ref:02X}')
+        if uq is None:
+            s += ' (verify)'
+        elif uq == 0x00:
+            s += ' (verification not used)'
+        elif uq & 0x08:
+            s += ' (verify)'
+        else:
+            s += f' (usage 0x{uq:02X})'
+        return s
+    if tag in (0xB4, 0xB6, 0xB8):
+        return f'SM CRT 0x{tag:02X}'
+    if tag == 0xA0:
+        return '(' + ' OR '.join(_arr_sc(t, v)
+                                 for t, _length, v in parse_tlv(value)) + ')'
+    if tag == 0xAF:
+        return '(' + ' AND '.join(_arr_sc(t, v)
+                                  for t, _length, v in parse_tlv(value)) + ')'
+    if tag == 0xA7:
+        # ISO/IEC 7816-4:2005 Table 23 p. 26: A7 contains security condition
+        # data objects (plural); keep every nested condition visible.
+        inner = parse_tlv(value)
+        if not inner:
+            return f'0x{tag:02X} {value.hex().upper()}'
+        inner_txt = ', '.join(_arr_sc(t, v) for t, _length, v in inner)
+        return f'NOT (ISO 7816-4) ({inner_txt})'
+    return f'0x{tag:02X} {value.hex().upper()}'
+
+
 def _decode_arr(raw, p1=None):
+    """EF.ARR records: AM_DO + SC_DO sequences in the expanded format
+    (ISO/IEC 7816-4:2005 §5.4.3.2 Tables 21-23; TS 102 221 §9.2.4/.6/.7).
+
+    The raw ``rules`` list (tag + hex) is preserved; ``decoded_rules``
+    carries the structured access-rule strings.  SC_DOs after one AM_DO
+    without an OR template all have to be fulfilled (AND)."""
     entries = []
+    decoded = []
     for tag, _length, value in parse_tlv(raw):
         entries.append({'tag': f'0x{tag:02X}', 'hex': value.hex().upper()})
-    return {'rules': entries} if entries else {'raw': raw.hex().upper()}
+        am = _arr_am_do(tag, value)
+        if am is not None:
+            decoded.append({'am': am, 'scs': []})
+            continue
+        sc = _arr_sc(tag, value)
+        if not decoded:
+            decoded.append({'am': '(no AM_DO)', 'scs': []})
+        decoded[-1]['scs'].append(sc)
+    if not entries:
+        return {'raw': raw.hex().upper()}
+    return {
+        'rules': entries,
+        'decoded_rules': [
+            r['am'] + (': ' + ' AND '.join(r['scs']) if r['scs'] else '')
+            for r in decoded
+        ],
+    }
 
 
 def _decode_pnn_text(value):
-    """Decode a TS 24.008 §10.5.3.5a Network Name (DCS byte + text)."""
+    """Decode a TS 24.008 §10.5.3.5a pp. 535-537 (TS 31.102 §4.2.58 pp.
+    73-74) Network Name: coding=(dcs>>4)&7, spare=dcs&7.
+
+    Coding 1 is UCS-2 (null-terminated); coding 0 is GSM 7-bit default
+    alphabet — a non-zero spare count gives the exact septet count
+    ``(len(data)*8 - spare)//7``; with no spare information the all-low-bytes
+    heuristic distinguishes unpacked octets from packed septets.
+    """
     if len(value) < 2:
         return ''
     dcs = value[0]
     coding = (dcs >> 4) & 0x07
+    spare = dcs & 0x07
     data = value[1:].rstrip(b'\xff')
     if coding == 1:  # UCS2
         null = data.find(b'\x00\x00')
@@ -3170,9 +3838,12 @@ def _decode_pnn_text(value):
             data = data[:null]
         return data.decode('utf-16-be', 'replace')
     if coding == 0:  # GSM 7-bit default alphabet
+        bits = len(data) * 8
+        if spare > 0:
+            return _decode_gsm7(data, max(0, (bits - spare) // 7))
         if all(b < 0x80 for b in data):
             return _decode_gsm7_octets(data)
-        return _decode_gsm7(data, None)
+        return _decode_gsm7(data, bits // 7)
     return ''
 
 
@@ -3213,20 +3884,69 @@ def _decode_cbmir(raw, p1=None):
     return {'ranges': ranges if len(ranges) > 1 else ranges[0]}
 
 
-def _decode_ecc(raw, p1=None):
-    """EF_ECC records (UICC_FILES §10.3.27): ECC digits BCD(2) + ESC(1)."""
-    if all(b == 0xff for b in raw):
+# TS 24.008 §10.5.4.33 Table 10.5.135d p. 599 — Emergency Service Category.
+_ECC_CATEGORIES = (
+    (0x01, 'police'),
+    (0x02, 'ambulance'),
+    (0x04, 'fire brigade'),
+    (0x08, 'marine guard'),
+    (0x10, 'mountain rescue'),
+    (0x20, 'manual eCall'),
+    (0x40, 'automatic eCall'),
+)
+
+
+def _ecc_category(cat):
+    kinds = [name for bit, name in _ECC_CATEGORIES if cat & bit]
+    return ', '.join(kinds) if kinds else f'0x{cat:02X}'
+
+
+def _decode_ecc_sim(raw, p1=None):
+    """EF.ECC in DF.GSM (TS 51.011 §10.3.27 pp. 58-59): transparent
+    3-byte emergency call codes, up to 6 digits packed nibble-wise
+    (digit 1 in the low nibble of byte 1, digit 2 in the high nibble, …)
+    with unused nibbles F.  There is no emergency category byte."""
+    if not raw or all(b == 0xff for b in raw):
         return {'empty': True}
-    recs = []
+    nums = []
     for i in range(0, len(raw) - 2, 3):
         rec = raw[i:i + 3]
         if all(b == 0xff for b in rec):
             continue
-        digits = _swap_nibbles(rec[:2].hex()).rstrip('fF')
-        recs.append({'number': digits or None, 'esc': f'0x{rec[2]:02X}'})
-    if not recs:
+        digits = _swap_nibbles(rec.hex()).rstrip('fF')
+        nums.append(digits or None)
+    if not nums:
         return {'raw': raw.hex().upper()}
-    return recs[0] if len(recs) == 1 else {'numbers': recs}
+    if len(nums) == 1:
+        return {'number': nums[0]}
+    return {'numbers': nums}
+
+
+def _decode_ecc_usim(raw, p1=None):
+    """EF.ECC in ADF.USIM (TS 31.102 §4.2.21 p. 45; TS 24.008 §10.5.4.33
+    Table 10.5.135d p. 599): linear-fixed X+4 record — 3-byte emergency
+    call code (same nibble packing, unused nibbles F), optional alpha
+    (bytes 4..X+3, TS 102 221 Annex A) and the category byte
+    (0x01 police, 0x02 ambulance, 0x04 fire brigade, 0x08 marine guard,
+    0x10 mountain rescue, 0x20 manual eCall, 0x40 automatic eCall)."""
+    if not raw or all(b == 0xff for b in raw):
+        return {'empty': True}
+    if len(raw) < 4:
+        return {'raw': raw.hex().upper()}
+    if all(b == 0xff for b in raw[:3]):
+        return {'empty': True}
+    out = {
+        'code': _swap_nibbles(raw[:3].hex()).rstrip('fF'),
+        'category': _ecc_category(raw[-1]),
+    }
+    alpha = _decode_annex_a(raw[3:-1].rstrip(b'\xff'))
+    if alpha:
+        out['alpha'] = alpha
+    return out
+
+
+# Back-compat alias: the historical global 6FB7 decoder is the DF.GSM form.
+_decode_ecc = _decode_ecc_sim
 
 
 def _decode_kc(raw, p1=None):
@@ -3275,17 +3995,41 @@ def _decode_ext1(raw, p1=None):
     }
 
 
-def _decode_ad(raw, p1=None):
-    """EF_AD (§10.3.18): op mode + additional info + optional MNC length."""
+# TS 51.011 §10.3.18 pp. 49-50 / TS 31.102 §4.2.18 pp. 42-44 /
+# TS 31.103 §4.2.5 pp. 14-15 — EF.AD operation-mode byte (whole byte).
+_AD_OP_MODES = {
+    0x00: 'normal operation',
+    0x80: 'type approval',
+    0x01: 'normal operation + specific facilities',
+    0x81: 'type approval + specific facilities',
+    0x02: 'maintenance (off line)',
+    0x04: 'cell test operation',
+}
+
+
+def _decode_ad(raw, p1=None, variant='usim'):
+    """EF.AD (TS 51.011 §10.3.18 pp. 49-50; TS 31.102 §4.2.18 pp. 42-44;
+    TS 31.103 §4.2.5 pp. 14-15): whole-byte operation-mode enum, bytes 2-3
+    additional info and byte 4 MNC length.
+
+    *variant* selects the file form: 'sim' makes byte 4 optional (only when
+    present and not 0xFF), 'usim' makes it mandatory when the file has at
+    least 4 bytes, and 'isim' has no MNC-length byte (bytes >= 4 ignored).
+    """
     if all(b == 0xff for b in raw):
         return {'empty': True}
-    op = raw[0] & 0x03
-    out = {'op_mode': {0: 'normal operation', 1: 'specific features'}.get(op, f'0x{op:02X}'),
-           'test_mode': bool(raw[0] & 0x04)}
+    if not raw:
+        return {'raw': raw.hex().upper()}
+    op = raw[0]
+    out = {'op_mode': _AD_OP_MODES.get(op, f'0x{op:02X}')}
     if len(raw) >= 3:
         out['additional_info'] = raw[1:3].hex().upper()
-    if len(raw) >= 4 and raw[3] != 0xff:
-        out['mnc_length'] = raw[3]
+    if variant == 'sim':
+        if len(raw) >= 4 and raw[3] != 0xff:
+            out['mnc_length'] = raw[3]
+    elif variant == 'usim':
+        if len(raw) >= 4:
+            out['mnc_length'] = raw[3]
     return out
 
 
@@ -3301,8 +4045,42 @@ def _decode_acl(raw, p1=None):
     return {'apns': apns} if apns else {'raw': raw.hex().upper()}
 
 
+def _decode_smsp_da(slot):
+    """SMSP TP-DA field: length = useful semi-octets/digits, then TON/NPI
+    and ceil(len/2) BCD octets (TS 23.040 §9.1.2.5 p. 47)."""
+    if not slot:
+        return ''
+    n = slot[0]
+    if n in (0x00, 0xff):
+        return ''
+    octets = min(10, (n + 1) // 2)
+    ton_npi = slot[1] if len(slot) > 1 else 0
+    digits = slot[2:2 + octets]
+    return _decode_bcd_address(bytes([ton_npi]) + digits)
+
+
+def _decode_smsp_sca(slot):
+    """SMSP SCA field: the length octet counts the following content octets
+    (TON/NPI included); 0/FF is an empty/default SMSC (TS 24.011
+    §8.2.5.2 p. 41)."""
+    if not slot:
+        return ''
+    n = slot[0]
+    if n in (0x00, 0xff):
+        return ''
+    content = slot[1:1 + n]
+    if not content:
+        return ''
+    return _decode_bcd_address(content)
+
+
 def _decode_smsp(raw, p1=None):
-    """EF_SMSP (§10.5.6): alpha(Y) + PI + TP-DA(12) + SCA(12) + PID/DCS/VP."""
+    """EF.SMSP (TS 31.102 §4.2.27 pp. 50-52 / TS 51.011 §10.5.6): alpha(Y)
+    + parameter indicators + TP-DA(12) + SCA(12) + PID/DCS/VP.
+
+    Parameter indicator bits 1..5 (1 = absent) are TP-DA, SCA, PID, DCS
+    and VP respectively; bits 6..8 are reserved.
+    """
     if all(b == 0xff for b in raw):
         return {'empty': True}
     if len(raw) < 28:
@@ -3315,14 +4093,14 @@ def _decode_smsp(raw, p1=None):
     pi = raw[y]
     out['param_indicators'] = f'0x{pi:02X}'
     if not (pi & 0x01):
-        out['tp_da'] = _decode_bcd_address(raw[y + 1:y + 13][:12])
-    if not (pi & 0x10):
-        out['sca'] = _decode_bcd_address(raw[y + 13:y + 25][:12])
+        out['tp_da'] = _decode_smsp_da(raw[y + 1:y + 13])
     if not (pi & 0x02):
-        out['tp_pid'] = f'0x{raw[y + 25]:02X}'
+        out['sca'] = _decode_smsp_sca(raw[y + 13:y + 25])
     if not (pi & 0x04):
-        out['tp_dcs'] = f'0x{raw[y + 26]:02X}'
+        out['tp_pid'] = f'0x{raw[y + 25]:02X}'
     if not (pi & 0x08):
+        out['tp_dcs'] = f'0x{raw[y + 26]:02X}'
+    if not (pi & 0x10):
         out['tp_vp'] = f'0x{raw[y + 27]:02X}'
     return out
 
@@ -3357,11 +4135,23 @@ def _decode_spdi(raw, p1=None):
 
 
 def _decode_spn(raw, p1=None):
+    """EF.SPN (TS 31.102 §4.2.12 p. 38 / TS 51.011 §10.3.11 p. 44):
+    display-condition byte + text.
+
+    B1 controls display of the registered PLMN name when the registered
+    PLMN is HPLMN or in EF.SPDI; B2 controls display of the service
+    provider name when it is neither HPLMN nor in EF.SPDI (B2=0 required,
+    B2=1 not required).  The list is EF.SPDI, not EF.OPLMNwAcT.
+    """
     if len(raw) < 2:
         return {'raw': raw.hex().upper()}
     cond = raw[0]
     text = _decode_annex_a(raw[1:].rstrip(b'\xff'))
-    out = {'display_condition': f'0x{cond:02X}'}
+    out = {
+        'display_condition': f'0x{cond:02X}',
+        'display_registered_plmn_in_hplmn_or_spdi': bool(cond & 0x01),
+        'display_spn_when_not_hplmn_or_spdi': not bool(cond & 0x02),
+    }
     if text:
         out['name'] = text
     return out
@@ -3384,10 +4174,12 @@ def _decode_loci(raw, p1=None):
 
 
 def _decode_acc(raw, p1=None):
+    """EF.ACC (TS 31.102 §4.2.15 p. 40 / TS 51.011 §10.3.15): byte 1
+    b8..b1 = class 15..8, byte 2 b8..b1 = class 7..0."""
     if len(raw) < 2:
         return {'raw': raw.hex().upper()}
     val = (raw[0] << 8) | raw[1]
-    classes = [i for i in range(16) if val & (0x8000 >> i)]
+    classes = [15 - i for i in range(16) if val & (0x8000 >> i)]
     return {'access_classes': classes}
 
 
@@ -3482,6 +4274,176 @@ def _decode_epsnsc(raw, p1=None):
     return out
 
 
+def _decode_sume(raw, p1=None):
+    """EF.SUME (SET UP MENU title elements).
+
+    USIM form: ETSI TS 102 222 V17.1.0 §7.1 p. 27 / TS 31.102 §4.5.4
+    p. 254 (DF_TELECOM '7F10'): COMPREHENSION-TLVs Title Alpha Identifier
+    (M), Title Icon Identifier (O) and Title Text Attribute (O); tags per
+    TS 101 220 V18.3.0 Table 7.23 — 05/85 alpha, 1E/9E icon, 50/D0 text
+    attribute.  The SIM form (TS 51.011 §10.3.34 pp. 63-64) defines the
+    same fields as "Simple TLVs" and delegates their coding to TS 51.014,
+    which is not in the pinned corpus; the same tolerant parser handles
+    both.  Unknown objects stay visible in ``raw_tlv``; with no known
+    object the raw file bytes are returned.
+    """
+    if not raw or all(b == 0xff for b in raw):
+        return {'empty': True}
+    out = {}
+    raw_tlv = []
+    for tag, _length, value in parse_tlv(raw):
+        if tag in (0x05, 0x85):
+            title = _decode_annex_a(value)
+            if title:
+                out['title'] = title
+            else:
+                raw_tlv.append({'tag': f'{tag:02X}', 'value': value.hex().upper()})
+        elif tag in (0x1E, 0x9E):
+            out['icon'] = value.hex().upper()
+        elif tag in (0x50, 0xD0):
+            # Title Text Attribute: keep the raw C-TLV value (its inner
+            # coding is not decoded here).
+            out['text_attribute'] = value.hex().upper()
+        else:
+            raw_tlv.append({'tag': f'{tag:02X}', 'value': value.hex().upper()})
+    if not out:
+        return {'raw': raw.hex().upper()}
+    if raw_tlv:
+        out['raw_tlv'] = raw_tlv
+    return out
+
+
+# TS 31.102 §4.4.2.1 Table 4.1 pp. 139-140 — EF.PBR primitive tags.
+EF_PBR_KINDS = {
+    0xC0: 'EF.ADN', 0xC1: 'EF.IAP', 0xC2: 'EF.EXT1', 0xC3: 'EF.SNE',
+    0xC4: 'EF.ANR', 0xC5: 'EF.PBC', 0xC6: 'EF.GRP', 0xC7: 'EF.AAS',
+    0xC8: 'EF.GAS', 0xC9: 'EF.UID', 0xCA: 'EF.EMAIL', 0xCB: 'EF.CCP1',
+    0xCC: 'EF.PURI',
+}
+
+
+def _pbr_tlvs(data):
+    """BER-TLV walk returning ``(tag, value, end)`` up to a truncated or
+    indefinite tail (never raises)."""
+    out = []
+    i = 0
+    n = len(data)
+    while i + 2 <= n:
+        tag = data[i]
+        i += 1
+        length = data[i]
+        i += 1
+        if length & 0x80:
+            num = length & 0x7F
+            if num == 0 or i + num > n:
+                break
+            length = int.from_bytes(data[i:i + num], 'big')
+            i += num
+        if i + length > n:
+            break
+        out.append((tag, data[i:i + length], i + length))
+        i += length
+    return out
+
+
+def _decode_pbr(raw, p1=None):
+    """EF.PBR phonebook reference record (TS 31.102 §4.4.2.1 Table 4.1
+    pp. 139-140): A8/A9/AA containers (types 1/2/3) holding primitive tags
+    C0..CC whose value length is 2 (FID) or 3 (FID + SFI).
+
+    The first FID of the first A8 is the master EF; the first C1 is EF.IAP.
+    Unknown/malformed primitives and a non-primitive AA container are kept
+    raw with a note; trailing FF padding is ignored and truncation is noted,
+    never raised.
+    """
+    if not raw or all(b == 0xff for b in raw):
+        return {'empty': True}
+    data = bytes(raw).rstrip(b'\xff')
+    out = {'master': None, 'iap': None, 'links': [], 'files': []}
+    notes = []
+    raw_tlv = []
+    tlvs = _pbr_tlvs(data)
+    if data and (not tlvs or tlvs[-1][2] != len(data)):
+        notes.append('truncated TLV at the end of the record')
+    seen_a8 = False
+    for tag, value, _end in tlvs:
+        if tag not in (0xA8, 0xA9, 0xAA):
+            notes.append(f'unexpected top-level tag {tag:02X}')
+            raw_tlv.append({'tag': f'{tag:02X}', 'value': value.hex().upper()})
+            continue
+        link = 1 if tag == 0xA8 else (2 if tag == 0xA9 else 3)
+        first_a8 = tag == 0xA8 and not seen_a8
+        if tag == 0xA8:
+            seen_a8 = True
+        inner = _pbr_tlvs(value)
+        complete = len(value) == 0 or (
+            bool(inner) and inner[-1][2] == len(value))
+        if tag == 0xAA and not complete:
+            out['links'].append({
+                'link': link, 'tag': 'AA', 'kind': None,
+                'fid': None, 'sfi': None, 'raw': value.hex().upper(),
+            })
+            notes.append(
+                'the AA (type 3) container is not a primitive list - '
+                'kept raw')
+            continue
+        if not complete:
+            notes.append(f'truncated TLV inside the {tag:02X} container')
+        for ptag, pvalue, _pend in inner:
+            kind = EF_PBR_KINDS.get(ptag)
+            fid = None
+            sfi = None
+            path = None
+            if len(pvalue) == 2:
+                fid = pvalue.hex().upper()
+            elif len(pvalue) == 3:
+                fid = pvalue[:2].hex().upper()
+                sfi = pvalue[2:3].hex().upper()
+            elif link == 3 and len(pvalue) > 3:
+                # TS 31.102 §4.4.2.1 p. 139: a type-3 primitive may carry a
+                # path-shaped reference where real cards use more than
+                # FID+SFI (the existing pbr.py parser documents this too).
+                path = pvalue.hex().upper()
+            if not kind or (fid is None and path is None):
+                out['links'].append({
+                    'link': link, 'tag': f'{ptag:02X}', 'kind': kind,
+                    'fid': fid, 'sfi': sfi, 'raw': pvalue.hex().upper(),
+                })
+                notes.append(
+                    f'unknown or malformed primitive tag {ptag:02X} '
+                    f'({pvalue.hex().upper()}) - kept raw')
+                continue
+            if path is not None:
+                out['links'].append({
+                    'link': link, 'tag': f'{ptag:02X}', 'kind': kind,
+                    'fid': None, 'sfi': None, 'path': path,
+                    'raw': pvalue.hex().upper(),
+                })
+                continue
+            out['links'].append({
+                'link': link, 'tag': f'{ptag:02X}', 'kind': kind,
+                'fid': fid, 'sfi': sfi,
+            })
+            if fid not in out['files']:
+                out['files'].append(fid)
+            if first_a8 and not out['master']:
+                out['master'] = fid
+            if ptag == 0xC1 and not out['iap']:
+                out['iap'] = fid
+    if raw_tlv:
+        out['raw_tlv'] = raw_tlv
+    if not out['links']:
+        result = {'raw': raw.hex().upper()}
+        if notes:
+            result['note'] = '; '.join(notes)
+        if raw_tlv:
+            result['raw_tlv'] = raw_tlv
+        return result
+    if notes:
+        out['note'] = '; '.join(notes)
+    return out
+
+
 def _decode_hex(raw, p1=None):
     if not raw or all(b == 0xff for b in raw):
         return {'empty': True}
@@ -3495,9 +4457,10 @@ FILE_DECODERS = {
     '2f05': _decode_li,
     '6f3c': _decode_sms_rec,
     '6f38': lambda raw, p1=None: _decode_service_table(raw, UST_SERVICES),
+    '6f56': lambda raw, p1=None: _decode_service_table(raw, EST_SERVICES),
     '6f30': _decode_plmn_list,
-    '6f7b': _decode_plmn_list,
-    '6f31': _decode_plmn_list,
+    '6f7b': _decode_fplmn,
+    '6f31': _decode_hpplmn,
     '6fd9': _decode_plmn_list,
     '6f60': _decode_plmn_wact,
     '6f61': _decode_plmn_wact,
@@ -3507,16 +4470,18 @@ FILE_DECODERS = {
     '6f49': _decode_adn,
     '6f3b': _decode_adn,
     '6f3a': _decode_adn,
-    '6f4d': _decode_adn,
+    '6f44': _decode_adn,
+    '6f4d': lambda raw, p1=None: _decode_adn(raw, p1=p1, layout=15),
     '6fc7': _decode_adn,
     '6f80': _decode_adn,
     '6f81': _decode_adn,
     '6f45': _decode_cbmi,
+    '6f48': _decode_cbmi,
     '6f50': _decode_cbmir,
     '2f06': _decode_arr,
     '6f06': _decode_arr,
     '6fc5': _decode_pnn,
-    '6fb7': _decode_ecc,
+    '6fb7': _decode_ecc_sim,
     '6f46': _decode_spn,
     '6f7e': _decode_loci,
     '6f73': _decode_psloci,
@@ -3528,7 +4493,6 @@ FILE_DECODERS = {
     '6f3f': _decode_hex,
     '6fae': _decode_phase,
     '6f78': _decode_acc,
-    '6fad': _decode_hex,
     '6f02': _decode_nai,
     '6f03': _decode_nai,
     '6f04': _decode_nai,
@@ -3547,8 +4511,46 @@ FILE_DECODERS = {
     '6fad': _decode_ad,
     '6f57': _decode_acl,
     '6f42': _decode_smsp,
+    '6f54': _decode_sume,
     '6fcd': _decode_spdi,
+    '4f30': _decode_pbr,
 }
+
+# DF-specific decoders: the same name/FID can be a different format in
+# different parents (EF.ECC/EF.AD in DF.GSM vs ADF.USIM, EF.SST vs EF.UST
+# 6F38, EF.PBR vs EF_SAI 4F30).
+DF_FILE_DECODERS = {
+    ('df_gsm', '6f38'): _decode_sst,
+    # TS 51.011 §10.3.33 / §10.7: EF.LOCIGPRS '6F53' lives in DF_GSM
+    # ('7F20'); under DF_TELECOM ('7F10') the same FID is EF.RMA
+    # (TS 102 222 V17.1.0 §7.2 p. 28 / TS 31.102 §4.5.8 p. 256).
+    ('df_gsm', '6f53'): _decode_psloci,
+    ('df_gsm', '6fb7'): _decode_ecc_sim,
+    ('adf.usim', '6fb7'): _decode_ecc_usim,
+    ('df_gsm', '6fad'): lambda raw, p1=None: _decode_ad(
+        raw, p1=p1, variant='sim'),
+    ('adf.usim', '6fad'): lambda raw, p1=None: _decode_ad(
+        raw, p1=p1, variant='usim'),
+    ('adf.isim', '6fad'): lambda raw, p1=None: _decode_ad(
+        raw, p1=p1, variant='isim'),
+    ('5f3a', '4f30'): _decode_pbr,
+}
+
+
+def _normalize_df(df):
+    """Fold the DF identities into the decoder-dispatch keys."""
+    if not df:
+        return ''
+    d = str(df).lower()
+    if d == '7f20':
+        return 'df_gsm'
+    if d in ('7fff', 'adf.usim') or (
+            d.startswith('aid:a0000000871002')
+            or d.startswith('aid:a000000087100b')):
+        return 'adf.usim'
+    if d == 'adf.isim' or d.startswith('aid:a0000000871004'):
+        return 'adf.isim'
+    return d
 
 
 def _file_name(fid, df=None):
@@ -3560,10 +4562,19 @@ def _file_name(fid, df=None):
 
 
 def _decode_file_data(fid, raw, p1=None, df=None):
-    """Decode file data using the FID's registered decoder."""
+    """Decode file data using the DF-specific decoder first, then the FID's
+    registered global decoder."""
     if not raw:
         return None
-    fn = FILE_DECODERS.get(fid)
+    f = (fid or '').lower()
+    ndf = _normalize_df(df)
+    # DF_SOLSA's EF_SAI reuses FID 4F30; it is not an EF.PBR.
+    if f == '4f30' and ndf == '5f70':
+        return None
+    # EF.RMA under DF_TELECOM shares 6F53 with EF.LOCIGPRS under DF_GSM.
+    if f == '6f53' and ndf and ndf != 'df_gsm':
+        return None
+    fn = DF_FILE_DECODERS.get((ndf, f)) or FILE_DECODERS.get(f)
     if not fn:
         return None
     try:
@@ -3572,8 +4583,8 @@ def _decode_file_data(fid, raw, p1=None, df=None):
         return None
     if not out:
         return None
-    out['fid'] = fid
-    out['ef'] = _file_name(fid, df)
+    out['fid'] = f
+    out['ef'] = _file_name(f, (df or '').lower())
     return out
 
 
@@ -3677,6 +4688,24 @@ def _file_summary(f):
 
 def _fcp_summary(response_for, fd, response):
     """Build a summary for a GET RESPONSE (FCP) following SELECT."""
+    if response.get('form') == 'gsm':
+        label = f"response for {response_for}"
+        typ = response.get('type_of_file')
+        struct = response.get('structure')
+        if typ:
+            label += f", {typ}"
+        if struct:
+            label += f", {struct}"
+        nrec = response.get('num_records')
+        rlen = response.get('record_length')
+        fsize = response.get('file_size')
+        if nrec and rlen:
+            label += f", {nrec} rec \u00d7 {rlen} B"
+        elif fsize is not None and typ == 'EF':
+            label += f", {fsize} B"
+        elif response.get('free_directory_memory') is not None:
+            label += f", {response['free_directory_memory']} B free"
+        return label
     ft = fd.get('file_type') or ''
     label = f"response for {response_for}, {ft}"
     if ft == 'DF or ADF':
@@ -3707,14 +4736,28 @@ def _fcp_brief(response):
     fid = response.get('file_id')
     name = response.get('file_id_name')
     what = name or (fid.upper() if fid else None)
-    if not what and not fd:
+    gsm = response.get('form') == 'gsm'
+    if not what and not fd and not gsm:
         return None
     label = f'FCP of {what}' if what else 'FCP'
     details = []
     ft = fd.get('file_type')
     if ft:
         details.append(ft)
-    if ft and ft != 'DF or ADF':
+    if gsm:
+        if response.get('type_of_file'):
+            details.append(response['type_of_file'])
+        if response.get('structure'):
+            details.append(response['structure'])
+        if response.get('num_records') and response.get('record_length'):
+            details.append('%d rec \u00d7 %d B' % (
+                response['num_records'], response['record_length']))
+        elif response.get('file_size') is not None and \
+                response.get('type_of_file') == 'EF':
+            details.append(f"{response['file_size']} B")
+        elif response.get('free_directory_memory') is not None:
+            details.append(f"{response['free_directory_memory']} B free")
+    elif ft and ft != 'DF or ADF':
         struct = fd.get('structure')
         if struct:
             details.append(struct)
@@ -3882,6 +4925,8 @@ def _build_summary(result):
         fd = response.get('file_descriptor')
         if fd:
             parts.append(_fcp_summary(result['response_for'], fd, response))
+        elif response.get('form') == 'gsm':
+            parts.append(_fcp_summary(result['response_for'], {}, response))
         elif response.get('tar'):
             st = response.get('status') or {}
             parts.append(f"{st.get('name') or ('0x' + st.get('code', ''))} · TAR {response['tar']}")
@@ -3968,7 +5013,17 @@ def decode_message(raw_data, prev=None):
                                0x9e, 0x9f):
             sw_bytes = sw_candidate
 
-    cmd_body_len = len(remaining) - 2 if sw_bytes else len(remaining)
+    wire_body_len = len(remaining) - 2 if sw_bytes else len(remaining)
+    response_data = b''
+    cmd_body_len = wire_body_len
+    # ENVELOPE is a case-4 command: TS 102 221 V18.4.0 §7.4.2.2 p. 57 allows
+    # an R-APDU carrying response data || SW after the C-APDU command data.
+    # A trace TPDU can therefore hold [Lc command data][response data][SW];
+    # split the command data at P3 instead of treating the response as an
+    # excessive command body.
+    if ins == 0xC2 and p3 > 0 and sw_bytes and wire_body_len > p3:
+        cmd_body_len = p3
+        response_data = remaining[p3:len(remaining) - 2]
 
     # Length sanity: P3 (Lc/Le) vs actual data captured.
     if cmd_body_len > p3:
@@ -4018,10 +5073,13 @@ def decode_message(raw_data, prev=None):
                 result['cmd'] = _decode_envelope(body)
             elif ins == 0x12:  # FETCH → proactive command body
                 result['cmd'] = _decode_proactive(body)
-            elif ins == 0xF2:  # STATUS → response data is the FCP of the current DF/EF
-                fcp = _decode_fcp(body)
-                if fcp:
-                    result['response'] = fcp
+            elif ins == 0xF2:  # STATUS → FCP, or 2G SIM MF/DF file information
+                if _looks_like_gsm_select(body):
+                    response = _decode_gsm_select(body)
+                else:
+                    response = _decode_fcp(body)
+                if response:
+                    result['response'] = response
             elif ins == 0x70:  # MANAGE CHANNEL → the channel the card assigned
                 if p1 == 0x00 and cmd_body_len == 1:
                     result['response'] = {'channel': body[0]}
@@ -4102,6 +5160,20 @@ def decode_message(raw_data, prev=None):
     if sw_bytes:
         result['sw'] = decode_sw(sw_bytes)
 
+    # ENVELOPE response data in the same trace TPDU (case 4): poll interval
+    # negotiation answer, or the empty SW 9000 accepted answer.
+    if ins == 0xC2:
+        cmd_dec = result.get('cmd') or {}
+        if 0x1C in (cmd_dec.get('event_codes') or []):
+            if response_data:
+                neg = _decode_poll_negotiation(response_data)
+                if neg is not None:
+                    result['response'] = {'poll_negotiation': neg}
+            elif ((result.get('sw') or {}).get('sw1') == '90' and
+                  (result.get('sw') or {}).get('sw2') == '00'):
+                result['response'] = {
+                    'poll_negotiation': _decode_poll_negotiation(b'')}
+
     # GET RESPONSE context: the response belongs to the previous command
     # if that command ended with SW1 '61' (response data available).
     if ins == 0xC0:
@@ -4136,13 +5208,21 @@ def decode_message(raw_data, prev=None):
                             'ef': _file_name(fid, prev.get('df')),
                             'record_numbers': list(remaining[:cmd_body_len]),
                         }
-                elif prev_ins == 0xC2:  # ENVELOPE → Response Packet (PoR)
+                elif prev_ins == 0xC2:  # ENVELOPE → PoR or poll negotiation reply
                     data = remaining[:cmd_body_len]
                     # RPI mapping precedes the packet: UDHL='02', IEIa='71',
                     # IEIDLa='00' (TS 31.115 §4.4).
                     if data[:3] == b'\x02\x71\x00':
                         result['response'] = _decode_response_packet(
                             data[3:], ciphered=bool(prev.get('por_ciphered')))
+                    elif (prev.get('envelope_event') == 0x1C or
+                          0x1C in (prev.get('envelope_events') or [])):
+                        # TS 102 223 V18.3.0 §7.5.22.2 p. 141 — response to
+                        # EVENT DOWNLOAD (Poll Interval Negotiation, event
+                        # 0x1C, §8.25 pp. 168-169).
+                        neg = _decode_poll_negotiation(data)
+                        if neg is not None:
+                            result['response'] = {'poll_negotiation': neg}
                 else:
                     response = _decode_response_for(prev_ins, remaining[:cmd_body_len])
                     if response:
