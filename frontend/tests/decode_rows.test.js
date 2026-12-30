@@ -7,11 +7,17 @@ const { loadSrc, extractFunc } = require('./helpers.js');
 
 const src = loadSrc();
 const DECRYPT_CACHE = {};
+const PAYLOAD_DECODE_CACHE = {};
 eval(
 	extractFunc(src, 'ifaceValue') + '\n' +
 	extractFunc(src, 'atrPpsRows') + '\n' +
 	extractFunc(src, 'hx') + '\n' +
+	extractFunc(src, 'bytesToHex') + '\n' +
 	extractFunc(src, 'escapeHtml') + '\n' +
+	extractFunc(src, 'smsTpduRows') + '\n' +
+	extractFunc(src, 'openChannelRows') + '\n' +
+	extractFunc(src, 'securedCommandDataRows') + '\n' +
+	extractFunc(src, 'parseCompactApdus') + '\n' +
 	extractFunc(src, 'responseRows') + '\n' +
 	extractFunc(src, 'cmdRows') + '\n' +
 	extractFunc(src, 'fileRows')
@@ -20,6 +26,15 @@ eval(
 function row(rows, label) {
 	const found = rows.find(r => r[0] === label);
 	return found ? found[1] : undefined;
+}
+
+function htmlRow(html, label) {
+	const esc = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	const m = new RegExp('<td class="label">' + esc +
+		'</td><td class="value">([\\s\\S]*?)</td>').exec(html || '');
+	if (!m) return undefined;
+	return m[1].replace(/&#39;/g, "'").replace(/&quot;/g, '"')
+		.replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
 }
 
 test('atrPpsRows: COMPACT-TLV historical and card capabilities', () => {
@@ -326,4 +341,533 @@ test('detail rows escape HTML in labels and values', () => {
 	});
 	assert.ok(file.includes('&lt;img src=x onerror=alert(1)&gt;'));
 	assert.ok(!file.includes('<img'));
+});
+
+test('responseRows: FCP error, descriptor byte and unknown objects', () => {
+	const err = responseRows({
+		error: 'truncated FCP template',
+		file_descriptor: {
+			descriptor_byte: '43', structure: 'transparent',
+			shareable: 'shareable',
+		},
+	});
+	assert.equal(htmlRow(err, 'FCP error'), 'truncated FCP template');
+	assert.equal(htmlRow(err, 'File descriptor'), '0x43');
+	assert.equal(htmlRow(err, 'Shareable'), 'shareable');
+	assert.equal(htmlRow(err, 'File type'), undefined);
+
+	const blank = responseRows({
+		file_descriptor: {descriptor_byte: '38', data_coding: '0x00'},
+	});
+	assert.equal(htmlRow(blank, 'File descriptor'), '0x38');
+	assert.equal(htmlRow(blank, 'File type'), undefined);
+	assert.equal(htmlRow(blank, 'Shareable'), undefined);
+	assert.equal(htmlRow(blank, 'Data coding'), '0x00');
+
+	const objs = responseRows({
+		objects: {
+			'80': '000A', '82': '4121000A', 'AB': '01',
+			'85': 'AABB', '0x85': 'CCDD', '99': 'FF', '0x9A': 'EE',
+		},
+	});
+	assert.equal(htmlRow(objs, 'Object 0x85'), 'AABB');
+	assert.equal(htmlRow(objs, 'Object 0x99'), 'FF');
+	assert.equal(htmlRow(objs, 'Object 0x9A'), 'EE');
+	assert.equal(htmlRow(objs, 'Object 0x80'), undefined);
+	assert.equal(htmlRow(objs, 'Object 0x82'), undefined);
+	assert.equal(htmlRow(objs, 'Object 0xAB'), undefined);
+	assert.doesNotMatch(objs, /CCDD/);
+
+	const decoded = responseRows({
+		total_file_size: 4096,
+		security_attr_proprietary: '0102',
+		extending_ef_id: '0304',
+		security_attr_expanded: 'AABB',
+		security_attr_compact: 'CC',
+		security_attr_template: 'DDEE',
+		objects: {
+			'81': '1000', '86': '0102', '87': '0304',
+			'8B': 'AABB', '8C': 'CC', 'AB': 'DDEE',
+		},
+	});
+	assert.equal(htmlRow(decoded, 'Total file size'), '4096 B');
+	assert.equal(htmlRow(decoded, 'Security attr (proprietary)'), '0102');
+	assert.equal(htmlRow(decoded, 'Extending EF ID'), '0304');
+	assert.equal(htmlRow(decoded, 'Security attr (expanded)'), 'AABB');
+	assert.equal(htmlRow(decoded, 'Security attr (compact)'), 'CC');
+	assert.equal(htmlRow(decoded, 'Security attr (template)'), 'DDEE');
+	assert.equal(htmlRow(decoded, 'Object 0x81'), undefined);
+	assert.equal(htmlRow(decoded, 'Object 0x86'), undefined);
+	assert.equal(htmlRow(decoded, 'Object 0x87'), undefined);
+	assert.equal(htmlRow(decoded, 'Object 0x8B'), undefined);
+	assert.equal(htmlRow(decoded, 'Object 0x8C'), undefined);
+	assert.equal(htmlRow(decoded, 'Object 0xAB'), undefined);
+});
+
+test('cmdRows: ENVELOPE event download fields', () => {
+	const ev = cmdRows({
+		events: ['Channel status'],
+		channel_status: {
+			channel: 3, established: true, info_code: 0,
+			info: 'No further info can be given', raw: '8300',
+		},
+		channel_data_length: 255,
+		channel_data_length_more: true,
+		call_cause: {raw: 'E091', code: 17, name: 'User busy'},
+		access_technology: 'E-UTRAN',
+	});
+	assert.equal(htmlRow(ev, 'Channel status'), 'channel 3 — link established');
+	assert.equal(htmlRow(ev, 'Channel data length'), '255 (>255 available)');
+	assert.equal(htmlRow(ev, 'Call cause'), '0xE091 — cause 17 (User busy)');
+	assert.equal(htmlRow(ev, 'Access technology'), 'E-UTRAN');
+
+	const dropped = cmdRows({
+		channel_status: {
+			channel: 2, established: false, info_code: 5,
+			info: 'Link dropped (network failure or user cancellation)',
+			raw: '0205',
+		},
+	});
+	assert.equal(htmlRow(dropped, 'Channel status'),
+		'channel 2 — link not established · info: Link dropped (network failure or user cancellation)');
+
+	const noChannel = cmdRows({
+		channel_status: {
+			channel: 0, established: false, info_code: 0,
+			info: 'No further info can be given', raw: '0000',
+		},
+	});
+	assert.equal(htmlRow(noChannel, 'Channel status'), 'no channel available');
+
+	const callNoName = cmdRows({call_cause: {raw: 'E012', code: 18}});
+	assert.equal(htmlRow(callNoName, 'Call cause'), '0xE012 — cause 18');
+	const callRaw = cmdRows({call_cause: {raw: 'E0'}});
+	assert.equal(htmlRow(callRaw, 'Call cause'), '0xE0');
+	const callTimeout = cmdRows({call_cause: {raw: '', name: 'Radio Link Timeout'}});
+	assert.equal(htmlRow(callTimeout, 'Call cause'), 'Radio Link Timeout');
+
+	const rej = cmdRows({
+		tracking_area: {mcc: '250', mnc: '99', tac: '1D99'},
+		routing_area: {mcc: '250', mnc: '99', lac: '1234', rac: 'AB'},
+		update_attach_type: 'EPS Attach',
+		rejection_cause: '0x0A',
+		extended_rejection_cause: '0x02',
+		extended_info: 'AABB',
+	});
+	assert.equal(htmlRow(rej, 'Tracking area'), 'MCC 250 MNC 99 · TAC 0x1D99');
+	assert.equal(htmlRow(rej, 'Routing area'), 'MCC 250 MNC 99 · LAC 0x1234 · RAC 0xAB');
+	assert.equal(htmlRow(rej, 'Update/attach type'), 'EPS Attach');
+	assert.equal(htmlRow(rej, 'Rejection cause'), '0x0A');
+	assert.equal(htmlRow(rej, 'Extended rejection cause'), '0x02');
+	assert.equal(htmlRow(rej, 'Extended information'), 'AABB');
+
+	const dc = cmdRows({
+		data_connection_status: 'successful',
+		data_connection_type: 'PDN',
+		sm_cause: '0x1B',
+		pdu_type: 'IPv4v6',
+		datetime: '2026-08-12 14:30:00 (UTC+03:00)',
+		apn: 'internet',
+		slices_status: 'Allowed',
+		partial_nssai: '0102',
+		last_envelope: true,
+	});
+	assert.equal(htmlRow(dc, 'Data connection status'), 'successful');
+	assert.equal(htmlRow(dc, 'Data connection type'), 'PDN');
+	assert.equal(htmlRow(dc, 'SM cause'), '0x1B');
+	assert.equal(htmlRow(dc, 'PDU type'), 'IPv4v6');
+	assert.equal(htmlRow(dc, 'Date/time'), '2026-08-12 14:30:00 (UTC+03:00)');
+	assert.equal(htmlRow(dc, 'APN'), 'internet');
+	assert.equal(htmlRow(dc, 'Slices status'), 'Allowed');
+	assert.equal(htmlRow(dc, 'Partial NSSAI'), '0102');
+	assert.equal(htmlRow(dc, 'Last envelope'), 'yes');
+});
+
+test('cmdRows: SMS-STATUS-REPORT, SMS-COMMAND and reassembly rows', () => {
+	const status = cmdRows({
+		tpdu: {
+			mti: 'SMS-STATUS-REPORT', mm: true, lp: true, srq: true,
+			mr: 0x42, ra: '+79031234567',
+			scts: '2026-08-12 14:30:00 (UTC+03:00)',
+			dt: '2025-05-12 14:30:00 (UTC+03:00)',
+			status_code: 33, status_name: 'SME busy',
+			pi: '07', pid: 0, pid_name: 'SME-to-SME (implicit)',
+			dcs: 0, encoding: 'GSM 7-bit', text: 'hello',
+		},
+	});
+	assert.equal(htmlRow(status, 'SMS TPDU'), 'SMS-STATUS-REPORT');
+	assert.equal(htmlRow(status, 'TP-RA'), '+79031234567');
+	assert.equal(htmlRow(status, 'TP-MR'), '0x42');
+	assert.equal(htmlRow(status, 'TP-SCTS'), '2026-08-12 14:30:00 (UTC+03:00)');
+	assert.equal(htmlRow(status, 'TP-DT'), '2025-05-12 14:30:00 (UTC+03:00)');
+	assert.equal(htmlRow(status, 'TP-ST'), '0x21 — SME busy');
+	assert.equal(htmlRow(status, 'TP-MMS'), 'no more messages waiting');
+	assert.equal(htmlRow(status, 'TP-LP'), 'set');
+	assert.equal(htmlRow(status, 'TP-SRQ'), 'result of SMS-COMMAND');
+	assert.equal(htmlRow(status, 'TP-PI'), '07');
+	assert.equal(htmlRow(status, 'TP-PID'), '0x00 — SME-to-SME (implicit)');
+	assert.equal(htmlRow(status, 'TP-DCS'), '0x00 — GSM 7-bit');
+	assert.equal(htmlRow(status, 'TP-UD'), 'hello');
+
+	const statusClear = cmdRows({
+		tpdu: {
+			mti: 'SMS-STATUS-REPORT', mm: false, lp: false, srq: false,
+			mr: 0x01, ra: '+1', status_code: 0, status_name: 'received by SME',
+		},
+	});
+	assert.equal(htmlRow(statusClear, 'TP-MMS'), 'more messages waiting');
+	assert.equal(htmlRow(statusClear, 'TP-LP'), undefined);
+	assert.equal(htmlRow(statusClear, 'TP-SRQ'), 'result of SMS-SUBMIT');
+	assert.equal(htmlRow(statusClear, 'TP-ST'), '0x00 — received by SME');
+
+	const srqSubmit = cmdRows({
+		tpdu: {mti: 'SMS-STATUS-REPORT', srq: 'SMS-SUBMIT'},
+	});
+	assert.equal(htmlRow(srqSubmit, 'TP-SRQ'), 'result of SMS-SUBMIT');
+	const srqCommand = cmdRows({
+		tpdu: {mti: 'SMS-STATUS-REPORT', srq: 'SMS-COMMAND'},
+	});
+	assert.equal(htmlRow(srqCommand, 'TP-SRQ'), 'result of SMS-COMMAND');
+	const srqOther = cmdRows({
+		tpdu: {mti: 'SMS-STATUS-REPORT', srq: 'CUSTOM'},
+	});
+	assert.equal(htmlRow(srqOther, 'TP-SRQ'), 'CUSTOM');
+
+	const command = cmdRows({
+		tpdu: {
+			mti: 'SMS-COMMAND', srr: true, mr: 0x11,
+			pid: 0, pid_name: 'SME-to-SME (implicit)',
+			ct: 2, ct_name: 'Delete previously submitted Short Message',
+			mn: 0x0A, da: '+79031234567', cdl: 8,
+			cd: '0102030405060708',
+		},
+	});
+	assert.equal(htmlRow(command, 'SMS TPDU'), 'SMS-COMMAND');
+	assert.equal(htmlRow(command, 'TP-CT'),
+		'0x02 — Delete previously submitted Short Message');
+	assert.equal(htmlRow(command, 'TP-MN'), '0x0A');
+	assert.equal(htmlRow(command, 'TP-SRR'), 'set');
+	assert.equal(htmlRow(command, 'TP-DA'), '+79031234567');
+	assert.equal(htmlRow(command, 'TP-CDL'), '8');
+	assert.equal(htmlRow(command, 'TP-CD'), '0102030405060708');
+
+	const longCd = cmdRows({
+		tpdu: {mti: 'SMS-COMMAND', ct: 1, cd: 'AB'.repeat(70)},
+	});
+	assert.equal(htmlRow(longCd, 'TP-CD'), 'AB'.repeat(60) + '…');
+
+	const reas = cmdRows({
+		tpdu: {
+			mti: 'SMS-DELIVER', oa: '+1',
+			reassembled: {
+				reference: 7, max: 2, parts: 2, complete: true,
+				text: 'hello world',
+			},
+		},
+	});
+	assert.equal(htmlRow(reas, 'SMS reassembled'), 'ref 7 · 2 parts');
+	assert.equal(htmlRow(reas, 'Text (reassembled)'), 'hello world');
+
+	const reasPayload = cmdRows({
+		tpdu: {
+			mti: 'SMS-SUBMIT', da: '+1',
+			reassembled: {
+				reference: 9, max: 1, parts: 1, complete: true,
+				payload: 'AB'.repeat(70),
+			},
+		},
+	});
+	assert.equal(htmlRow(reasPayload, 'Payload (reassembled)'),
+		'AB'.repeat(60) + '…');
+});
+
+test('fileRows: SMS TPDU status-report, command and reassembly fields', () => {
+	const status = fileRows({
+		ef: 'EF.SMS', fid: '6F3C',
+		tpdu: {
+			mti: 'SMS-STATUS-REPORT', mm: true, lp: true, srq: false,
+			ra: '+79031234567', dt: '2025-05-12 14:30:00 (UTC+03:00)',
+			status_code: 33, status_name: 'SME busy',
+		},
+	});
+	assert.equal(htmlRow(status, 'TP-RA'), '+79031234567');
+	assert.equal(htmlRow(status, 'TP-DT'), '2025-05-12 14:30:00 (UTC+03:00)');
+	assert.equal(htmlRow(status, 'TP-ST'), '0x21 — SME busy');
+	assert.equal(htmlRow(status, 'TP-MMS'), 'no more messages waiting');
+	assert.equal(htmlRow(status, 'TP-LP'), 'set');
+	assert.equal(htmlRow(status, 'TP-SRQ'), 'result of SMS-SUBMIT');
+
+	const command = fileRows({
+		ef: 'EF.SMS', fid: '6F3C',
+		tpdu: {
+			mti: 'SMS-COMMAND', srr: true, ct: 3,
+			ct_name: 'Enable Status Report Request', mn: 0x05,
+			cdl: 2, cd: 'AABB',
+		},
+	});
+	assert.equal(htmlRow(command, 'TP-CT'),
+		'0x03 — Enable Status Report Request');
+	assert.equal(htmlRow(command, 'TP-MN'), '0x05');
+	assert.equal(htmlRow(command, 'TP-SRR'), 'set');
+	assert.equal(htmlRow(command, 'TP-CD'), 'AABB');
+
+	const reas = fileRows({
+		ef: 'EF.SMS', fid: '6F3C',
+		tpdu: {
+			mti: 'SMS-DELIVER', oa: '+1',
+			reassembled: {
+				reference: 5, max: 2, parts: 2, complete: true,
+				text: 'joined text',
+			},
+		},
+	});
+	assert.equal(htmlRow(reas, 'SMS reassembled'), 'ref 5 · 2 parts');
+	assert.equal(htmlRow(reas, 'Text (reassembled)'), 'joined text');
+});
+
+test('openChannelRows: connection objects and malformed raw', () => {
+	const rows = openChannelRows('Push', {
+		command_name: 'OPEN CHANNEL',
+		qualifier: 1,
+		qualifier_name: 'immediate link establishment (bearer-dependent)',
+		device_ids: {src: 'UICC', dst: 'Terminal'},
+		alpha: 'Menu',
+		bearer: '0x03',
+		buffer_size: 512,
+		apn: 'megafon.ru',
+		transport: {protocol: 0, name: 'protocol 0x00', port: 4096},
+		other_address: '77.221.153.19',
+		channel_data: '',
+		text_strings: ['login', 'password'],
+		raw_tlv: [{tag: '1E', value: '01'}],
+	});
+	assert.equal(row(rows, 'Push command'),
+		'OPEN CHANNEL — immediate link establishment (bearer-dependent)');
+	assert.equal(row(rows, 'Push devices'), 'UICC → Terminal');
+	assert.equal(row(rows, 'Push alpha'), 'Menu');
+	assert.equal(row(rows, 'Push bearer'), '0x03');
+	assert.equal(row(rows, 'Push buffer size'), '512');
+	assert.equal(row(rows, 'Push APN'), 'megafon.ru');
+	assert.equal(row(rows, 'Push transport'), 'protocol 0x00 · 0 · port 4096');
+	assert.equal(row(rows, 'Push destination'), '77.221.153.19');
+	assert.equal(row(rows, 'Push channel data'), '');
+	assert.equal(row(rows, 'Push text'), 'login, password');
+	assert.equal(row(rows, 'Push TLV 0x1E'), '01');
+
+	const longData = openChannelRows('Push', {channel_data: 'AB'.repeat(80)});
+	assert.equal(row(longData, 'Push channel data'), 'AB'.repeat(60) + '…');
+
+	const raw = openChannelRows('Trigger', {raw: '0105'});
+	assert.equal(row(raw, 'Trigger raw'), '0105');
+
+	const cmdOnly = openChannelRows('Push', {command_name: 'OPEN CHANNEL'});
+	assert.equal(row(cmdOnly, 'Push command'), 'OPEN CHANNEL');
+});
+
+test('securedCommandDataRows: admin trigger fields', () => {
+	const rows = securedCommandDataRows({
+		kind: 'admin_trigger',
+		connection: {
+			command_name: 'OPEN CHANNEL',
+			qualifier_name: 'immediate link establishment (bearer-dependent)',
+			device_ids: {src: 'UICC', dst: 'Terminal'},
+			bearer: '0x03', buffer_size: 512, apn: 'megafon.ru',
+			transport: {protocol: 2, name: 'TCP client, remote', port: 10174},
+			other_address: '77.221.153.19',
+		},
+		security: {
+			psk_identity: '0123456789ABCDEF0123',
+			psk_identity_hex: '3031323334353637383941424344454630313233',
+			key_version: '40', key_id: '01',
+		},
+		retry: {
+			counter: 1, delay: '00:00:01',
+			failure_raw: '4641494C', failure_text: 'FAIL',
+		},
+		http: {host: '', agent: 'agent1', uri: '/Download'},
+		raw_tlv: [{tag: '07', value: 'AA'}],
+	});
+	assert.equal(row(rows, 'Push SMS trigger'), 'Administration session parameters');
+	assert.equal(row(rows, 'Trigger command'),
+		'OPEN CHANNEL — immediate link establishment (bearer-dependent)');
+	assert.equal(row(rows, 'Trigger devices'), 'UICC → Terminal');
+	assert.equal(row(rows, 'Trigger bearer'), '0x03');
+	assert.equal(row(rows, 'Trigger buffer size'), '512');
+	assert.equal(row(rows, 'Trigger APN'), 'megafon.ru');
+	assert.equal(row(rows, 'Trigger transport'),
+		'TCP client, remote · 2 · port 10174');
+	assert.equal(row(rows, 'Trigger destination'), '77.221.153.19');
+	assert.equal(row(rows, 'PSK identity'), '0123456789ABCDEF0123');
+	assert.equal(row(rows, 'PSK identity (hex)'),
+		'3031323334353637383941424344454630313233');
+	assert.equal(row(rows, 'Key version'), '40');
+	assert.equal(row(rows, 'Key id'), '01');
+	assert.equal(row(rows, 'Retry counter'), '1');
+	assert.equal(row(rows, 'Retry delay'), '00:00:01');
+	assert.equal(row(rows, 'Retry failure'), 'FAIL (4641494C)');
+	assert.equal(row(rows, 'HTTP host'), '');
+	assert.equal(row(rows, 'X-Admin-From'), 'agent1');
+	assert.equal(row(rows, 'HTTP URI'), '/Download');
+	assert.equal(row(rows, 'Trigger TLV 0x07'), 'AA');
+
+	const sameIdentity = securedCommandDataRows({
+		kind: 'admin_trigger',
+		security: {psk_identity: '01020304', psk_identity_hex: '01020304'},
+		retry: {counter: 2, failure_raw: '626F6F6D', failure_text: 'boom'},
+		connection: {raw: '0105'},
+	});
+	assert.equal(row(sameIdentity, 'PSK identity'), '01020304');
+	assert.equal(row(sameIdentity, 'PSK identity (hex)'), undefined);
+	assert.equal(row(sameIdentity, 'Retry failure'), 'boom (626F6F6D)');
+	assert.equal(row(sameIdentity, 'Trigger raw'), '0105');
+	assert.equal(row(sameIdentity, 'Trigger command'), undefined);
+
+	const badSecurity = securedCommandDataRows({
+		kind: 'admin_trigger', security: {raw: '050102'},
+	});
+	assert.equal(row(badSecurity, 'PSK parameters raw'), '050102');
+});
+
+test('securedCommandDataRows: PUSH command fields', () => {
+	const rows = securedCommandDataRows({
+		kind: 'push', p2: 2, p2_name: 'CAT_TP link establishment',
+		framing: 'compact', raw: '80EC0102',
+		objects: {
+			transport: {protocol: 0, name: 'protocol 0x00', port: 4096},
+			buffer_size: 512, channel_data: '0102',
+		},
+	});
+	assert.equal(row(rows, 'Push command'), 'CAT_TP link establishment (P2=0x02)');
+	assert.equal(row(rows, 'Push framing'), 'compact');
+	assert.equal(row(rows, 'Push transport'), 'protocol 0x00 · 0 · port 4096');
+	assert.equal(row(rows, 'Push buffer size'), '512');
+	assert.equal(row(rows, 'Push channel data'), '0102');
+	assert.equal(row(rows, 'Push raw'), undefined);
+
+	const emptyObjects = securedCommandDataRows({
+		kind: 'push', p2: 4, p2_name: 'Identification Packet',
+		framing: 'expanded', raw: '80EC010400', objects: {},
+	});
+	assert.equal(row(emptyObjects, 'Push command'), 'Identification Packet (P2=0x04)');
+	assert.equal(row(emptyObjects, 'Push raw'), '80EC010400');
+});
+
+test('cmdRows: secured command_data replaces the C-APDU fallback', () => {
+	const baseSec = {
+		cpl: 40, chl: 13, ciphered: false,
+		spi: {
+			hex: '1220', counter: 'counter must be one higher',
+			ciphering: false, rc_cc_ds: 'CC', por: 'PoR required',
+		},
+		kic: {key: 1, algo: 'DES (unused)'},
+		kid: {key: 1, algo: 'AES-CMAC (unused)'},
+		tar: 'B00000', cntr: '0000000000', pcntr: 0, data: '81AABB',
+		command_data: {
+			kind: 'admin_trigger',
+			connection: {
+				command_name: 'OPEN CHANNEL',
+				qualifier_name: 'immediate link establishment (bearer-dependent)',
+				device_ids: {src: 'UICC', dst: 'Terminal'},
+				apn: 'megafon.ru',
+			},
+			http: {uri: '/Download'},
+		},
+	};
+	const html = cmdRows({
+		tpdu: {mti: 'SMS-DELIVER', secured: baseSec},
+	});
+	assert.equal(htmlRow(html, 'Push SMS trigger'),
+		'Administration session parameters');
+	assert.equal(htmlRow(html, 'Trigger command'),
+		'OPEN CHANNEL — immediate link establishment (bearer-dependent)');
+	assert.equal(htmlRow(html, 'Trigger APN'), 'megafon.ru');
+	assert.equal(htmlRow(html, 'HTTP URI'), '/Download');
+	assert.doesNotMatch(html, /Application message/);
+
+	// A reassembled secured packet carries t.secured + reassembled metadata.
+	const reas = cmdRows({
+		tpdu: {
+			mti: 'SMS-SUBMIT',
+			secured: {
+				...baseSec,
+				command_data: {
+					kind: 'push', p2: 1, p2_name: 'BIP channel opening',
+					framing: 'compact',
+					objects: {apn: 'internet', buffer_size: 1024},
+				},
+			},
+			reassembled: {
+				reference: 3, max: 2, parts: 2, complete: true,
+			},
+		},
+	});
+	assert.equal(htmlRow(reas, 'SMS reassembled'), 'ref 3 · 2 parts');
+	assert.equal(htmlRow(reas, 'Push command'),
+		'BIP channel opening (P2=0x01)');
+	assert.equal(htmlRow(reas, 'Push APN'), 'internet');
+	assert.equal(htmlRow(reas, 'Push buffer size'), '1024');
+	assert.doesNotMatch(reas, /Application message/);
+});
+
+test('cmdRows: decrypted payload cache feeds command_data rows', () => {
+	const cipher = 'CIPHERTESTBLOCK';
+	DECRYPT_CACHE[cipher] = {
+		cntr: [0, 0, 0, 0, 1], pcntr: 0, rc: [], data: [0xAA, 0xBB], pad: 0,
+	};
+	PAYLOAD_DECODE_CACHE['AABB'] = {
+		kind: 'push', p2: 3, p2_name: 'TCP connection', framing: 'expanded',
+		objects: {apn: 'internet'},
+	};
+	const html = cmdRows({
+		tpdu: {
+			mti: 'SMS-DELIVER',
+			secured: {
+				cpl: 40, chl: 13, ciphered: true, cipher_block: cipher,
+				kic_raw: 0x12,
+				spi: {
+					hex: '1224', counter: 'counter must be one higher',
+					ciphering: true, rc_cc_ds: 'CC', por: 'PoR required',
+				},
+				kic: {key: 1, algo: 'DES'},
+				kid: {key: 1, algo: 'AES-CMAC'},
+				tar: 'B00000', cntr: '0000000000', pcntr: 0,
+				data: 'DEADBEEF',
+			},
+		},
+	});
+	assert.equal(htmlRow(html, 'CNTR (decrypted)'), '0x0000000001 (1)');
+	assert.equal(htmlRow(html, 'Secured data (decrypted)'), 'AABB');
+	assert.equal(htmlRow(html, 'Push command'), 'TCP connection (P2=0x03)');
+	assert.equal(htmlRow(html, 'Push framing'), 'expanded');
+	assert.equal(htmlRow(html, 'Push APN'), 'internet');
+	assert.doesNotMatch(html, /Application message/);
+	delete DECRYPT_CACHE[cipher];
+	delete PAYLOAD_DECODE_CACHE['AABB'];
+});
+
+test('cmdRows: secured data without command_data keeps the C-APDU fallback', () => {
+	const html = cmdRows({
+		tpdu: {
+			mti: 'SMS-SUBMIT',
+			secured: {
+				cpl: 18, chl: 13, ciphered: false,
+				spi: {
+					hex: '1220', counter: 'counter must be one higher',
+					ciphering: false, rc_cc_ds: 'CC', por: 'PoR required',
+				},
+				kic: {key: 1, algo: 'DES (unused)'},
+				kid: {key: 1, algo: 'AES-CMAC (unused)'},
+				tar: 'B00000', cntr: '0000000000', pcntr: 0, data: 'AA',
+			},
+		},
+	});
+	assert.equal(htmlRow(html, 'Application message (plaintext)'), '1 C-APDU');
+	assert.doesNotMatch(html, /Push SMS trigger|Push command/);
+});
+
+test('SCP80 decrypt strip uses the stateless decode endpoint', () => {
+	assert.match(src, /decodeScp80Data\(hex\)\s*\{\s*return this\._fetch\('POST', '\/api\/decode\/scp80-data', \{ hex \}\);\s*\}/);
+	assert.match(src, /const res = await API\.decodeScp80Data\(dataHex\);/);
+	assert.match(src, /PAYLOAD_DECODE_CACHE\[dataHex\] = res && res\.decoded \? res\.decoded : null;/);
+	assert.match(src, /PAYLOAD_DECODE_CACHE\[dataHex\] = null;/);
 });

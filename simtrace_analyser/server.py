@@ -11,7 +11,7 @@ from urllib.parse import urlparse, parse_qs, quote
 
 from .capture import CaptureManager, GsmtapListener, DirectSniffer, _log
 from .database import Database
-from .decode import looks_like_apdu
+from .decode import looks_like_apdu, decode_scp80_command_data
 from .comprion import (ComprionError, decode_text, looks_like_comprion,
                        parse_comprion)
 from simtrace2_pysniff.gsmtap import build_gsmtap_packet, GSMTAP_SIM_ATR, GSMTAP_SIM_APDU
@@ -181,6 +181,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._handle_capture_stop()
         elif path == '/api/sessions/import':
             self._handle_import_session(params)
+        elif path == '/api/decode/scp80-data':
+            self._handle_decode_scp80_data()
         else:
             self._send_error(404, 'Not found')
 
@@ -337,6 +339,37 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_error(400, f"Unknown import format '{fmt}' "
                                   "(use 'pcap' or 'comprion')")
+
+    def _handle_decode_scp80_data(self):
+        """Stateless decode of a client-side decrypted SCP80 payload.
+
+        Accepts JSON ``{'hex': '<plaintext secured data hex>'}`` (no keys
+        or crypto server-side) and returns ``{'decoded': <dict or null>}``.
+        """
+        try:
+            body = self._read_json()
+        except (ValueError, UnicodeDecodeError):
+            self._send_error(400, 'Invalid JSON body')
+            return
+        if not isinstance(body, dict):
+            self._send_error(400, 'Invalid JSON body')
+            return
+        raw_hex = body.get('hex')
+        if not isinstance(raw_hex, str):
+            self._send_error(400, "hex must be a string")
+            return
+        raw_hex = raw_hex.strip()
+        if not raw_hex or len(raw_hex) % 2:
+            self._send_error(400, 'hex must be non-empty even-length hex')
+            return
+        if len(raw_hex) > 2 * 1024 * 1024:  # 1 MiB of bytes
+            self._send_error(400, 'hex is too large')
+            return
+        if any(c not in '0123456789abcdefABCDEF' for c in raw_hex):
+            self._send_error(400, 'hex must be valid hexadecimal')
+            return
+        decoded = decode_scp80_command_data(bytes.fromhex(raw_hex))
+        self._send_json({'decoded': decoded})
 
     def _handle_import_pcap(self, params, raw=None):
         if raw is None:

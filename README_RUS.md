@@ -47,7 +47,7 @@ http://127.0.0.1:8081/.
 Wheel содержит интерфейс внутри пакета, поэтому сервер отдаёт его сам:
 
 ```sh
-pip install ./simtrace_analyser-2.8.0-py3-none-any.whl
+pip install ./simtrace_analyser-2.9.0-py3-none-any.whl
 simtrace-analyser-server --capture gsmtap
 ```
 
@@ -61,7 +61,7 @@ Fedora), сначала создайте виртуальное окружени
 CLI — выбрать последнюю:
 
 ```sh
-pip install https://github.com/anttro/simtrace-analyser/releases/download/v2.8.0/simtrace_analyser-2.8.0-py3-none-any.whl
+pip install https://github.com/anttro/simtrace-analyser/releases/download/v2.9.0/simtrace_analyser-2.9.0-py3-none-any.whl
 # или:
 gh release download --pattern '*.whl'
 pip install ./simtrace_analyser-*.whl
@@ -69,7 +69,7 @@ pip install ./simtrace_analyser-*.whl
 
 ### 2. Zip (без установки)
 
-Скачайте `simtrace-analyser-2.8.0.zip` со страницы релиза и распакуйте в любое
+Скачайте `simtrace-analyser-2.9.0.zip` со страницы релиза и распакуйте в любое
 место: это рабочее дерево (пакеты Python, интерфейс, скрипты запуска и документация —
 без тестов и git). Архив подходит для любой ОС. Затем запустите.
 
@@ -547,14 +547,20 @@ Python 3 должен быть в `PATH` (проверьте `python --version` 
   `63F1/F2` (больше данных), `9300` (SAT busy), `9850`, `9862–64`
 - SIM Toolkit — SAT (GSM 11.14), CAT (TS 102 223) и USAT (TS 31.111):
   proactive-команды с декодированными квалификаторами, TERMINAL RESPONSE,
-  ENVELOPE (Menu Selection, Call Control, SMS-PP download…); учитываются
-  известные несоответствия старых карт, нераспознанные TLV сохраняются
+  ENVELOPE (Menu Selection, Call Control, SMS-PP download…) с
+  объектами событий EVENT DOWNLOAD (состояние канала/длина данных,
+  причины вызова, технология доступа, отклонение сети, смена состояния
+  соединения данных, статус срезов; неизвестные TLV сохраняются как есть);
+  учитываются известные несоответствия старых карт
 - TERMINAL CAPABILITY (TS 102 221 §11.1.19) — питание терминала (класс
   напряжения, максимальный ток, тактовая частота), расширенные логические
   каналы, дополнительные интерфейсы (UICC-CLF) и возможности eUICC
   (SGP.22/SGP.32)
-- SMS TPDU — SMS-DELIVER/SUBMIT, метки времени SCTS, информационные
-  элементы UDH
+- SMS TPDU — SMS-DELIVER/SUBMIT, **SMS-STATUS-REPORT** (TP-RA/TP-DT/TP-ST и
+  опциональные поля TP-PI), **SMS-COMMAND** (TP-CT/TP-MN/TP-DA/TP-CD), метки
+  времени SCTS, информационные элементы UDH (включая параметры управления
+  SMSC и источник UDH); **сборка составных SMS** из нескольких сообщений
+  трассы для текста и для защищённых пакетов SCP80
 - SCP80 OTA secured packets — биты SPI (шифрование, требование/режим PoR,
   RC/CC/DS, счётчик), алгоритм KIc/KID + набор ключей, TAR, CNTR/PCNTR;
   декодирование Response Packet (PoR) по GET RESPONSE; **опциональная
@@ -564,14 +570,25 @@ Python 3 должен быть в `PATH` (проверьте `python --version` 
   в эфире CNTR/PCNTR/RC — это шифротекст, и они так и помечены); защищённое
   сообщение приложения декодируется как поток **C-APDU** (SELECT,
   UPDATE BINARY, …) с полной разбивкой CLA/INS/P1/P2/Lc/Le — сразу для
-  открытого текста или после расшифровки для зашифрованных пакетов
+  открытого текста или после расшифровки для зашифрованных пакетов;
+  **push-SMS-триггеры** декодируются из защищённых данных (параметры
+  триггера администрирования GP RAM-over-HTTP — параметры соединения /
+  объекты OPEN CHANNEL, безопасность, политика повторов, параметры
+  HTTP POST — и команды PUSH TS 102 226 в компактном виде или в шаблоне
+  Command Scripting `AA`/`AE`). Открытые триггеры декодируются сразу;
+  для зашифрованных пакетов браузер отправляет на
+  `POST /api/decode/scp80-data` только расшифрованные данные (ключ на
+  сервер не передаётся)
 - Разбор ATR (пересчёт тактовой частоты, Fi/Di, битовая маска T,
-  безопасен для усечённых ATR) и FCP/FCI TLV; исторические байты
-  разбираются как COMPACT-TLV объекты UICC (TS 102 221 §6.3.1) — card
-  service data, **card capabilities** (ISO 7816-4 §8.1.1.2.7 таблица 88:
-  способы назначения и заявленное максимальное число логических каналов,
-  `8 or more` у карт с расширенными каналами) и завершающий индикатор
-  состояния (LCS/SW)
+  безопасен для усечённых ATR) и FCP/FCI TLV; декодирование FCP следует
+  TS 102 221 таблица 11.5 (включая RFU-строку `b8=1` и пустые строки типа
+  файла), сохраняет все объекты данных в `objects`, а при повреждённом или
+  усечённом FCP оставляет частичные поля и явную ошибку `error`;
+  исторические байты разбираются как COMPACT-TLV объекты UICC
+  (TS 102 221 §6.3.1) — card service data, **card capabilities**
+  (ISO 7816-4 §8.1.1.2.7 таблица 88: способы назначения и заявленное
+  максимальное число логических каналов, `8 or more` у карт с
+  расширенными каналами) и завершающий индикатор состояния (LCS/SW)
 
 **Интерфейс SIMtrace Analyser** ([`frontend/`](frontend/)):
 

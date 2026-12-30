@@ -684,6 +684,7 @@ function detail_time_html(msg) {
 // in-memory only and never sent to the server.
 const OTA_KEYS = {};      // key-set number -> key hex
 const DECRYPT_CACHE = {}; // cipher_block hex -> {cntr,pcntr,rc,data,pad} | {error}
+const PAYLOAD_DECODE_CACHE = {}; // plaintext data hex -> command_data dict or null
 
 function hexToBytes(h) {
     const o = [];
@@ -1261,6 +1262,7 @@ const API = {
     },
     searchMessages(sessionId, query) { return this._fetch('GET', `/api/apdu/search?session_id=${sessionId}&q=${encodeURIComponent(query)}`); },
     filterMessages(sessionId, type) { return this._fetch('GET', `/api/apdu/filter?session_id=${sessionId}&type=${type}`); },
+    decodeScp80Data(hex) { return this._fetch('POST', '/api/decode/scp80-data', { hex }); },
     async _importPost(params, body, contentType) {
         const res = await fetch(API_BASE() + '/api/sessions/import?' + params, {
             method: 'POST',
@@ -1336,14 +1338,31 @@ function responseRows(resp) {
     if (!resp) return '';
     const rows = [];
     if (resp.qualifier) rows.push(['Qualifier', resp.qualifier]);
+    if (resp.error) rows.push(['FCP error', resp.error]);
     const fd = resp.file_descriptor;
     if (fd) {
-        rows.push(['File type', fd.file_type]);
+        if (fd.file_type !== undefined && fd.file_type !== null && fd.file_type !== '') {
+            rows.push(['File type', fd.file_type]);
+        } else if (fd.descriptor_byte) {
+            rows.push(['File descriptor', '0x' + fd.descriptor_byte]);
+        }
         if (fd.structure) rows.push(['Structure', fd.structure]);
-        rows.push(['Shareable', fd.shareable]);
+        if (fd.shareable !== undefined && fd.shareable !== null && fd.shareable !== '') {
+            rows.push(['Shareable', fd.shareable]);
+        }
         if (fd.data_coding) rows.push(['Data coding', fd.data_coding]);
         if (fd.record_length != null) rows.push(['Record length', fd.record_length]);
         if (fd.num_records != null) rows.push(['Records', fd.num_records]);
+    }
+    if (resp.objects && typeof resp.objects === 'object') {
+        const covered = new Set(['80', '81', '82', '83', '84', '86', '87', '88', '8A', '8B', '8C', 'AB', 'C6']);
+        const seen = new Set();
+        for (const [rawTag, val] of Object.entries(resp.objects)) {
+            const tag = String(rawTag).toUpperCase().replace(/^0X/, '');
+            if (seen.has(tag) || covered.has(tag)) continue;
+            seen.add(tag);
+            rows.push(['Object 0x' + tag, val]);
+        }
     }
     if (resp.form === 'gsm' && !fd) {
         rows.push(['Format', 'GSM (2G SIM) file information']);
@@ -1370,6 +1389,24 @@ function responseRows(resp) {
     if (resp.life_cycle) rows.push(['Life cycle', resp.life_cycle]);
     if (resp.file_size != null && resp.type_of_file !== 'MF' && resp.type_of_file !== 'DF') {
         rows.push(['File Size', resp.file_size + ' B']);
+    }
+    if (resp.total_file_size != null) {
+        rows.push(['Total file size', resp.total_file_size + ' B']);
+    }
+    if (resp.security_attr_proprietary !== undefined && resp.security_attr_proprietary !== null) {
+        rows.push(['Security attr (proprietary)', resp.security_attr_proprietary]);
+    }
+    if (resp.extending_ef_id !== undefined && resp.extending_ef_id !== null) {
+        rows.push(['Extending EF ID', resp.extending_ef_id]);
+    }
+    if (resp.security_attr_expanded !== undefined && resp.security_attr_expanded !== null) {
+        rows.push(['Security attr (expanded)', resp.security_attr_expanded]);
+    }
+    if (resp.security_attr_compact !== undefined && resp.security_attr_compact !== null) {
+        rows.push(['Security attr (compact)', resp.security_attr_compact]);
+    }
+    if (resp.security_attr_template !== undefined && resp.security_attr_template !== null) {
+        rows.push(['Security attr (template)', resp.security_attr_template]);
     }
     if (resp.short_ef_id) rows.push(['Short EF ID', resp.short_ef_id]);
     if (resp.channel != null) rows.push(['Assigned channel', resp.channel]);
@@ -1463,6 +1500,196 @@ function responseRows(resp) {
         rows.map(([l, v]) => `<tr><td class="label">${escapeHtml(String(l))}</td><td class="value">${escapeHtml(String(v))}</td></tr>`).join('');
 }
 
+function smsTpduRows(t) {
+    const rows = [];
+    if (t.mti !== undefined) rows.push(['SMS TPDU', t.mti]);
+    if (t.oa) rows.push(['TP-OA', t.oa]);
+    if (t.ra) rows.push(['TP-RA', t.ra]);
+    if (t.da) rows.push(['TP-DA', t.da]);
+    if (t.mr !== undefined) rows.push(['TP-MR', '0x' + hx(t.mr, 2)]);
+    if (t.scts) rows.push(['TP-SCTS', t.scts]);
+    if (t.dt) rows.push(['TP-DT', t.dt]);
+    if (t.status_code !== undefined) {
+        rows.push(['TP-ST', '0x' + hx(t.status_code, 2) +
+            (t.status_name ? ' — ' + t.status_name : '')]);
+    }
+    if (t.mm !== undefined) {
+        rows.push(['TP-MMS', t.mm ? 'no more messages waiting' : 'more messages waiting']);
+    }
+    if (t.lp) rows.push(['TP-LP', 'set']);
+    if (t.srq !== undefined && t.srq !== null) {
+        let v;
+        if (t.srq === true || String(t.srq).toUpperCase() === 'SMS-COMMAND') {
+            v = 'result of SMS-COMMAND';
+        } else if (t.srq === false || String(t.srq).toUpperCase() === 'SMS-SUBMIT') {
+            v = 'result of SMS-SUBMIT';
+        } else {
+            v = String(t.srq);
+        }
+        rows.push(['TP-SRQ', v]);
+    }
+    if (t.pi !== undefined) rows.push(['TP-PI', t.pi]);
+    if (t.pid !== undefined) rows.push(['TP-PID', '0x' + hx(t.pid, 2) + (t.pid_name ? ' — ' + t.pid_name : '')]);
+    if (t.dcs !== undefined) {
+        const di = t.dcs_info || {};
+        let dcsTxt = '0x' + hx(t.dcs, 2) + ' — ' + t.encoding;
+        if (di.group) dcsTxt += ' · ' + di.group;
+        if (di.compressed) dcsTxt += ' · compressed';
+        if (di.indication) dcsTxt += ' · ' + di.indication + ' (' + di.sense + ')';
+        else if (t.msg_class !== undefined && di.has_class) dcsTxt += ' · class ' + t.msg_class;
+        rows.push(['TP-DCS', dcsTxt]);
+    }
+    if (t.ct !== undefined) {
+        rows.push(['TP-CT', '0x' + hx(t.ct, 2) + (t.ct_name ? ' — ' + t.ct_name : '')]);
+    }
+    if (t.mn !== undefined) rows.push(['TP-MN', '0x' + hx(t.mn, 2)]);
+    if (t.srr) rows.push(['TP-SRR', 'set']);
+    if (t.cdl !== undefined) rows.push(['TP-CDL', t.cdl]);
+    if (t.cd !== undefined) {
+        const cd = String(t.cd);
+        rows.push(['TP-CD', cd.length > 120 ? cd.slice(0, 120) + '\u2026' : cd]);
+    }
+    if (t.vp) rows.push(['TP-VP', t.vp]);
+    if (Array.isArray(t.udh)) {
+        for (const ie of t.udh) {
+            let v = ie.name || ('IEI ' + ie.iei);
+            const d = ie.data;
+            if (d) {
+                if (d.seq !== undefined && d.max !== undefined)
+                    v += ` — ref ${d.reference}, part ${d.seq}/${d.max}`;
+                else if (d.dest_port !== undefined)
+                    v += ` — dst ${d.dest_port}, src ${d.orig_port}`;
+                else if (d.count !== undefined)
+                    v += ` — ${d.indication || 'messages'}: ${d.count}` + (d.store ? ' (store)' : '');
+            }
+            if (ie.hex) v += ' · ' + ie.hex;
+            rows.push(['UDH', v]);
+        }
+    }
+    if (t.text !== undefined) rows.push(['TP-UD', t.text]);
+    if (t.payload) rows.push(['TP-UD (payload)', t.payload]);
+
+    const r = t.reassembled;
+    if (r && r.complete) {
+        rows.push(['SMS reassembled', 'ref ' + r.reference + ' · ' + r.max + ' parts']);
+        if (r.text !== undefined) rows.push(['Text (reassembled)', r.text]);
+        if (r.payload !== undefined) {
+            const p = String(r.payload);
+            rows.push(['Payload (reassembled)', p.length > 120 ? p.slice(0, 120) + '\u2026' : p]);
+        }
+    }
+    return rows;
+}
+
+function openChannelRows(prefix, obj) {
+    const rows = [];
+    if (!obj || typeof obj !== 'object') return rows;
+    if (obj.raw !== undefined) rows.push([prefix + ' raw', String(obj.raw)]);
+    if (obj.command_name !== undefined || obj.qualifier_name !== undefined || obj.qualifier !== undefined) {
+        let v = obj.command_name ? String(obj.command_name) : '';
+        if (obj.qualifier_name) v += (v ? ' — ' : '') + obj.qualifier_name;
+        else if (obj.qualifier !== undefined && obj.qualifier !== null && obj.qualifier !== 0) {
+            v += (v ? ' — ' : '') + '0x' + hx(obj.qualifier, 2);
+        }
+        if (v) rows.push([prefix + ' command', v]);
+    }
+    if (obj.device_ids) {
+        const di = obj.device_ids;
+        rows.push([prefix + ' devices', typeof di === 'string' ? di : (di.src + ' → ' + di.dst)]);
+    }
+    if (obj.alpha) rows.push([prefix + ' alpha', obj.alpha]);
+    if (obj.bearer !== undefined && obj.bearer !== null) {
+        rows.push([prefix + ' bearer', String(obj.bearer)]);
+    }
+    if (obj.buffer_size !== undefined && obj.buffer_size !== null) {
+        rows.push([prefix + ' buffer size', String(obj.buffer_size)]);
+    }
+    if (obj.apn !== undefined && obj.apn !== null) {
+        rows.push([prefix + ' APN', String(obj.apn)]);
+    }
+    if (obj.other_address !== undefined && obj.other_address !== null) {
+        rows.push([prefix + ' destination', String(obj.other_address)]);
+    }
+    if (obj.transport) {
+        const t = obj.transport;
+        const parts = [];
+        if (t.name) parts.push(t.name);
+        if (t.protocol !== undefined && t.protocol !== null) parts.push(String(t.protocol));
+        if (t.port !== undefined && t.port !== null) parts.push('port ' + t.port);
+        if (parts.length) rows.push([prefix + ' transport', parts.join(' · ')]);
+    }
+    if (obj.channel_data !== undefined && obj.channel_data !== null) {
+        const d = String(obj.channel_data);
+        rows.push([prefix + ' channel data', d.length > 120 ? d.slice(0, 120) + '\u2026' : d]);
+    }
+    if (Array.isArray(obj.text_strings) && obj.text_strings.length) {
+        rows.push([prefix + ' text', obj.text_strings.join(', ')]);
+    }
+    if (Array.isArray(obj.raw_tlv)) {
+        for (const t of obj.raw_tlv) rows.push([prefix + ' TLV 0x' + t.tag, t.value]);
+    }
+    return rows;
+}
+
+function securedCommandDataRows(cd) {
+    const rows = [];
+    if (!cd || typeof cd !== 'object') return rows;
+    if (cd.kind === 'admin_trigger') {
+        rows.push(['Push SMS trigger', 'Administration session parameters']);
+        if (cd.connection) rows.push(...openChannelRows('Trigger', cd.connection));
+        if (cd.security) {
+            const s = cd.security;
+            if (s.psk_identity !== undefined) rows.push(['PSK identity', String(s.psk_identity)]);
+            if (s.psk_identity_hex !== undefined &&
+                (!s.psk_identity ||
+                    String(s.psk_identity_hex).toUpperCase() !== String(s.psk_identity).toUpperCase())) {
+                rows.push(['PSK identity (hex)', String(s.psk_identity_hex)]);
+            }
+            if (s.key_version !== undefined) rows.push(['Key version', String(s.key_version)]);
+            if (s.key_id !== undefined) rows.push(['Key id', String(s.key_id)]);
+            if (s.raw !== undefined) rows.push(['PSK parameters raw', String(s.raw)]);
+        }
+        if (cd.retry) {
+            const r = cd.retry;
+            if (r.counter !== undefined) rows.push(['Retry counter', String(r.counter)]);
+            if (r.delay !== undefined) rows.push(['Retry delay', String(r.delay)]);
+            if (r.failure_text !== undefined || r.failure_raw !== undefined) {
+                let v = r.failure_text !== undefined ? String(r.failure_text) : '';
+                if (r.failure_raw !== undefined) {
+                    const raw = String(r.failure_raw);
+                    if (!v) v = raw;
+                    else if (v.toUpperCase() !== raw.toUpperCase()) v += ' (' + raw + ')';
+                }
+                rows.push(['Retry failure', v]);
+            }
+            if (r.raw !== undefined) rows.push(['Retry raw', String(r.raw)]);
+        }
+        if (cd.http) {
+            const h = cd.http;
+            if (h.raw !== undefined) rows.push(['HTTP parameters raw', String(h.raw)]);
+            if (h.host !== undefined) rows.push(['HTTP host', String(h.host)]);
+            if (h.agent !== undefined) rows.push(['X-Admin-From', String(h.agent)]);
+            if (h.uri !== undefined) rows.push(['HTTP URI', String(h.uri)]);
+        }
+        if (Array.isArray(cd.raw_tlv)) {
+            for (const t of cd.raw_tlv) rows.push(['Trigger TLV 0x' + t.tag, t.value]);
+        }
+    } else if (cd.kind === 'push') {
+        let v = cd.p2_name ? String(cd.p2_name) : '';
+        if (cd.p2 !== undefined && cd.p2 !== null) {
+            const p2s = 'P2=0x' + hx(cd.p2, 2);
+            v = v ? v + ' (' + p2s + ')' : p2s;
+        }
+        if (v) rows.push(['Push command', v]);
+        if (cd.framing !== undefined) rows.push(['Push framing', String(cd.framing)]);
+        if (cd.objects) rows.push(...openChannelRows('Push', cd.objects));
+        if (cd.raw !== undefined && (!cd.objects || !Object.keys(cd.objects).length)) {
+            rows.push(['Push raw', String(cd.raw)]);
+        }
+    }
+    return rows;
+}
+
 function cmdRows(cmd) {
     if (!cmd) return '';
     const rows = [];
@@ -1486,6 +1713,91 @@ function cmdRows(cmd) {
     if (cmd.caller) rows.push(['Caller', cmd.caller]);
     if (cmd.transaction_id !== undefined) rows.push(['Transaction', cmd.transaction_id]);
     if (cmd.subaddress) rows.push(['Subaddress', cmd.subaddress]);
+    if (cmd.channel_status) {
+        const cs = cmd.channel_status;
+        let v = cs.channel === 0 ? 'no channel available'
+            : 'channel ' + cs.channel + ' — ' +
+                (cs.established ? 'link established' : 'link not established');
+        if (cs.info_code !== undefined && cs.info_code !== null && cs.info_code !== 0) {
+            v += ' · info: ' + (cs.info || ('0x' + hx(cs.info_code, 2)));
+        }
+        rows.push(['Channel status', v]);
+    }
+    if (cmd.channel_data_length !== undefined) {
+        rows.push(['Channel data length', String(cmd.channel_data_length) +
+            (cmd.channel_data_length_more ? ' (>255 available)' : '')]);
+    }
+    if (cmd.call_cause) {
+        const cc = cmd.call_cause;
+        const raw = cc.raw !== undefined && cc.raw !== null ? String(cc.raw) : '';
+        let v = raw ? (/^0x/i.test(raw) ? raw : '0x' + raw) : '';
+        if (cc.code !== undefined && cc.code !== null) {
+            v += (v ? ' — ' : '') + 'cause ' + cc.code + (cc.name ? ' (' + cc.name + ')' : '');
+        }
+        if (!v && cc.name) v = String(cc.name);
+        rows.push(['Call cause', v]);
+    }
+    if (cmd.access_technology !== undefined && cmd.access_technology !== null) {
+        rows.push(['Access technology', String(cmd.access_technology)]);
+    }
+    if (cmd.tracking_area) {
+        const ta = cmd.tracking_area;
+        const parts = [];
+        if (ta.mcc !== undefined || ta.mnc !== undefined) {
+            parts.push('MCC ' + (ta.mcc !== undefined ? ta.mcc : '?') +
+                ' MNC ' + (ta.mnc !== undefined ? ta.mnc : '?'));
+        }
+        if (ta.tac) parts.push('TAC 0x' + String(ta.tac).replace(/^0x/i, ''));
+        rows.push(['Tracking area', parts.join(' · ')]);
+    }
+    if (cmd.routing_area) {
+        const ra = cmd.routing_area;
+        const parts = [];
+        if (ra.mcc !== undefined || ra.mnc !== undefined) {
+            parts.push('MCC ' + (ra.mcc !== undefined ? ra.mcc : '?') +
+                ' MNC ' + (ra.mnc !== undefined ? ra.mnc : '?'));
+        }
+        if (ra.lac) parts.push('LAC 0x' + String(ra.lac).replace(/^0x/i, ''));
+        if (ra.rac) parts.push('RAC 0x' + String(ra.rac).replace(/^0x/i, ''));
+        rows.push(['Routing area', parts.join(' · ')]);
+    }
+    if (cmd.update_attach_type !== undefined && cmd.update_attach_type !== null) {
+        rows.push(['Update/attach type', String(cmd.update_attach_type)]);
+    }
+    if (cmd.rejection_cause !== undefined && cmd.rejection_cause !== null) {
+        rows.push(['Rejection cause', String(cmd.rejection_cause)]);
+    }
+    if (cmd.extended_rejection_cause !== undefined && cmd.extended_rejection_cause !== null) {
+        rows.push(['Extended rejection cause', String(cmd.extended_rejection_cause)]);
+    }
+    if (cmd.extended_info !== undefined && cmd.extended_info !== null) {
+        rows.push(['Extended information', String(cmd.extended_info)]);
+    }
+    if (cmd.data_connection_status !== undefined && cmd.data_connection_status !== null) {
+        rows.push(['Data connection status', String(cmd.data_connection_status)]);
+    }
+    if (cmd.data_connection_type !== undefined && cmd.data_connection_type !== null) {
+        rows.push(['Data connection type', String(cmd.data_connection_type)]);
+    }
+    if (cmd.sm_cause !== undefined && cmd.sm_cause !== null) {
+        rows.push(['SM cause', String(cmd.sm_cause)]);
+    }
+    if (cmd.pdu_type !== undefined && cmd.pdu_type !== null) {
+        rows.push(['PDU type', String(cmd.pdu_type)]);
+    }
+    if (cmd.datetime !== undefined && cmd.datetime !== null) {
+        rows.push(['Date/time', String(cmd.datetime)]);
+    }
+    if (cmd.apn !== undefined && cmd.apn !== null) {
+        rows.push(['APN', String(cmd.apn)]);
+    }
+    if (cmd.slices_status !== undefined && cmd.slices_status !== null) {
+        rows.push(['Slices status', String(cmd.slices_status)]);
+    }
+    if (cmd.partial_nssai !== undefined && cmd.partial_nssai !== null) {
+        rows.push(['Partial NSSAI', String(cmd.partial_nssai)]);
+    }
+    if (cmd.last_envelope) rows.push(['Last envelope', 'yes']);
     if (cmd.smsc) rows.push(['SMSC', cmd.smsc]);
     if (cmd.tp_da) rows.push(['TP-DA', cmd.tp_da]);
     if (cmd.device_ids) {
@@ -1604,40 +1916,7 @@ function cmdRows(cmd) {
     // SM TPDU (nested in SMS-PP download / SEND SHORT MESSAGE)
     const t = cmd.tpdu;
     if (t) {
-        rows.push(['SMS TPDU', t.mti]);
-        if (t.oa) rows.push(['TP-OA', t.oa]);
-        if (t.da) rows.push(['TP-DA', t.da]);
-        if (t.mr !== undefined) rows.push(['TP-MR', '0x' + hx(t.mr, 2)]);
-        if (t.scts) rows.push(['TP-SCTS', t.scts]);
-        if (t.pid !== undefined) rows.push(['TP-PID', '0x' + hx(t.pid, 2) + (t.pid_name ? ' — ' + t.pid_name : '')]);
-        if (t.dcs !== undefined) {
-            const di = t.dcs_info || {};
-            let dcsTxt = '0x' + hx(t.dcs, 2) + ' — ' + t.encoding;
-            if (di.group) dcsTxt += ' · ' + di.group;
-            if (di.compressed) dcsTxt += ' · compressed';
-            if (di.indication) dcsTxt += ' · ' + di.indication + ' (' + di.sense + ')';
-            else if (t.msg_class !== undefined && di.has_class) dcsTxt += ' · class ' + t.msg_class;
-            rows.push(['TP-DCS', dcsTxt]);
-        }
-        if (t.vp) rows.push(['TP-VP', t.vp]);
-        if (Array.isArray(t.udh)) {
-            for (const ie of t.udh) {
-                let v = ie.name || ('IEI ' + ie.iei);
-                const d = ie.data;
-                if (d) {
-                    if (d.seq !== undefined && d.max !== undefined)
-                        v += ` — ref ${d.reference}, part ${d.seq}/${d.max}`;
-                    else if (d.dest_port !== undefined)
-                        v += ` — dst ${d.dest_port}, src ${d.orig_port}`;
-                    else if (d.count !== undefined)
-                        v += ` — ${d.indication || 'messages'}: ${d.count}` + (d.store ? ' (store)' : '');
-                }
-                if (ie.hex) v += ' · ' + ie.hex;
-                rows.push(['UDH', v]);
-            }
-        }
-        if (t.text !== undefined) rows.push(['TP-UD', t.text]);
-        if (t.payload) rows.push(['TP-UD (payload)', t.payload]);
+        for (const r of smsTpduRows(t)) rows.push(r);
 
         const sec = t.secured;
         if (sec && !sec.raw) {
@@ -1669,60 +1948,71 @@ function cmdRows(cmd) {
                     rows.push(['Secured data (decrypted)', bytesToHex(dec.data)]);
                 }
             }
-            // Application message: the secured data is a C-APDU stream —
-            // plaintext when unciphered, decrypted content otherwise.
-            const appSrc = !sec.ciphered && sec.data ? {hex: sec.data, src: 'plaintext'}
-                : (sec.cipher_block && dec && !dec.error) ? {hex: bytesToHex(dec.data), src: 'decrypted'}
-                : null;
-            if (appSrc && appSrc.hex) {
-                const apdus = parseCompactApdus(appSrc.hex)
-                    .filter(a => a.label !== 'Unknown');
-                if (apdus.length) {
-                    rows.push(['Application message (' + appSrc.src + ')',
-                        apdus.length + ' C-APDU' + (apdus.length > 1 ? 's' : '')]);
-                    let n = 0;
-                    for (const apdu of apdus) {
-                        if (apdu.label === 'Le') {
-                            rows.push(['· Le (trailing)',
-                                (apdu.hex || '') + (apdu.desc ? ' — ' + apdu.desc : '')]);
-                            continue;
-                        }
-                        n++;
-                        const kids = apdu.children || [];
-                        const insKid = kids.find(k => k.label === 'INS');
-                        const name = insKid ? (insKid.desc || '') : apdu.label;
-                        rows.push(['C-APDU #' + n + ' — ' + (name || apdu.label) +
-                            (apdu.label.includes('implied CLA') ? ' (implied CLA)' : ''),
-                            apdu.hex || '']);
-                        // Compact layout: pair CLA+INS and P1+P2; skip a
-                        // desc that merely repeats the hex value.
-                        const fmtKid = k => {
-                            let v = k.hex || '';
-                            if (k.desc && k.desc !== k.hex) v += ' — ' + k.desc;
-                            return v;
-                        };
-                        const byLabel = {};
-                        for (const k of kids) byLabel[k.label] = k;
-                        const pairs = [['CLA', 'INS'], ['P1', 'P2']];
-                        const done = new Set();
-                        for (const [a, b] of pairs) {
-                            if (byLabel[a] && byLabel[b]) {
-                                rows.push(['· ' + a + ', ' + b,
-                                    fmtKid(byLabel[a]) + ', ' + fmtKid(byLabel[b])]);
-                                done.add(a);
-                                done.add(b);
+            // Decoded SCP80 command data (admin trigger / PUSH) — supplied
+            // by the server for unencrypted packets, or fetched statelessly
+            // after a client-side decrypt (PAYLOAD_DECODE_CACHE).
+            const plainHex = !sec.ciphered && sec.data ? sec.data
+                : (sec.cipher_block && dec && !dec.error ? bytesToHex(dec.data) : null);
+            const cd = sec.command_data ||
+                (plainHex && PAYLOAD_DECODE_CACHE[plainHex] ? PAYLOAD_DECODE_CACHE[plainHex] : null);
+            if (cd) {
+                for (const r of securedCommandDataRows(cd)) rows.push(r);
+            } else {
+                // Application message: the secured data is a C-APDU stream —
+                // plaintext when unciphered, decrypted content otherwise.
+                const appSrc = plainHex
+                    ? {hex: plainHex, src: (!sec.ciphered && sec.data) ? 'plaintext' : 'decrypted'}
+                    : null;
+                if (appSrc && appSrc.hex) {
+                    const apdus = parseCompactApdus(appSrc.hex)
+                        .filter(a => a.label !== 'Unknown');
+                    if (apdus.length) {
+                        rows.push(['Application message (' + appSrc.src + ')',
+                            apdus.length + ' C-APDU' + (apdus.length > 1 ? 's' : '')]);
+                        let n = 0;
+                        for (const apdu of apdus) {
+                            if (apdu.label === 'Le') {
+                                rows.push(['· Le (trailing)',
+                                    (apdu.hex || '') + (apdu.desc ? ' — ' + apdu.desc : '')]);
+                                continue;
+                            }
+                            n++;
+                            const kids = apdu.children || [];
+                            const insKid = kids.find(k => k.label === 'INS');
+                            const name = insKid ? (insKid.desc || '') : apdu.label;
+                            rows.push(['C-APDU #' + n + ' — ' + (name || apdu.label) +
+                                (apdu.label.includes('implied CLA') ? ' (implied CLA)' : ''),
+                                apdu.hex || '']);
+                            // Compact layout: pair CLA+INS and P1+P2; skip a
+                            // desc that merely repeats the hex value.
+                            const fmtKid = k => {
+                                let v = k.hex || '';
+                                if (k.desc && k.desc !== k.hex) v += ' — ' + k.desc;
+                                return v;
+                            };
+                            const byLabel = {};
+                            for (const k of kids) byLabel[k.label] = k;
+                            const pairs = [['CLA', 'INS'], ['P1', 'P2']];
+                            const done = new Set();
+                            for (const [a, b] of pairs) {
+                                if (byLabel[a] && byLabel[b]) {
+                                    rows.push(['· ' + a + ', ' + b,
+                                        fmtKid(byLabel[a]) + ', ' + fmtKid(byLabel[b])]);
+                                    done.add(a);
+                                    done.add(b);
+                                }
+                            }
+                            for (const k of kids) {
+                                if (done.has(k.label)) continue;
+                                rows.push(['· ' + k.label, fmtKid(k)]);
+                                if (k.children) for (const c of k.children) {
+                                    rows.push(['· · ' + c.label, fmtKid(c)]);
+                                }
                             }
                         }
-                        for (const k of kids) {
-                            if (done.has(k.label)) continue;
-                            rows.push(['· ' + k.label, fmtKid(k)]);
-                            if (k.children) for (const c of k.children) {
-                                rows.push(['· · ' + c.label, fmtKid(c)]);
-                            }
-                        }
+                    } else {
+                        rows.push(['Application message (' + appSrc.src + ')', appSrc.hex]);
                     }
-                } else {
-                    rows.push(['Application message (' + appSrc.src + ')', appSrc.hex]);
                 }
             }
         }
@@ -1868,12 +2158,7 @@ function fileRows(f) {
         }
         if (f.raw) rows.push(['Data', f.raw]);
         if (f.tpdu) {
-            const t = f.tpdu;
-            rows.push(['SMS TPDU', t.mti]);
-            if (t.oa) rows.push(['TP-OA', t.oa]);
-            if (t.da) rows.push(['TP-DA', t.da]);
-            if (t.text !== undefined) rows.push(['TP-UD', t.text]);
-            if (t.payload) rows.push(['TP-UD (payload)', t.payload]);
+            for (const r of smsTpduRows(f.tpdu)) rows.push(r);
         }
     }
 
@@ -2139,6 +2424,13 @@ function showDetail(msg, entry) {
             if (!keyHex) return;
             try {
                 const parsed = await decryptSecured(secured, keyHex);
+                const dataHex = bytesToHex(parsed.data);
+                try {
+                    const res = await API.decodeScp80Data(dataHex);
+                    PAYLOAD_DECODE_CACHE[dataHex] = res && res.decoded ? res.decoded : null;
+                } catch (e) {
+                    PAYLOAD_DECODE_CACHE[dataHex] = null;
+                }
                 OTA_KEYS[keySet] = keyHex;
                 DECRYPT_CACHE[secured.cipher_block] = parsed;
                 status.textContent = '✓ decrypted';
@@ -3921,7 +4213,7 @@ function onSearchChange() {
 }
 
 // ──────────────────── Versioning ────────────────────
-const PWA_VERSION = '2.8.0';
+const PWA_VERSION = '2.9.0';
 const MIN_SERVER_VERSION = '2.3.0';
 
 function parseVersion(v) {

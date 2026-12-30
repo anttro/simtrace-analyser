@@ -47,7 +47,7 @@ http://127.0.0.1:8081/.
 The wheel includes the UI, so the server serves it by itself:
 
 ```sh
-pip install ./simtrace_analyser-2.8.0-py3-none-any.whl
+pip install ./simtrace_analyser-2.9.0-py3-none-any.whl
 simtrace-analyser-server --capture gsmtap
 ```
 
@@ -61,7 +61,7 @@ Every artifact is on the
 CLI can pick the latest one:
 
 ```sh
-pip install https://github.com/anttro/simtrace-analyser/releases/download/v2.8.0/simtrace_analyser-2.8.0-py3-none-any.whl
+pip install https://github.com/anttro/simtrace-analyser/releases/download/v2.9.0/simtrace_analyser-2.9.0-py3-none-any.whl
 # or:
 gh release download --pattern '*.whl'
 pip install ./simtrace_analyser-*.whl
@@ -69,7 +69,7 @@ pip install ./simtrace_analyser-*.whl
 
 ### 2. Zip (no installer)
 
-Download `simtrace-analyser-2.8.0.zip` from the release page and extract it
+Download `simtrace-analyser-2.9.0.zip` from the release page and extract it
 anywhere: it is the runtime tree (the Python packages, the web UI, the launchers
 and the docs — no tests, no git).  The archive works on any OS; then run:
 
@@ -535,13 +535,20 @@ prompt).
   `9300` (SAT busy), `9850`, `9862–64`
 - SIM Toolkit — SAT (GSM 11.14), CAT (TS 102 223) and USAT (TS 31.111)
   proactive commands with decoded qualifiers, TERMINAL RESPONSE, ENVELOPE
-  (Menu Selection, Call Control, SMS-PP download…); tolerates known
-  non-compliant legacy-card quirks and preserves unrecognized TLVs
+  (Menu Selection, Call Control, SMS-PP download…) with event-specific
+  EVENT DOWNLOAD payloads (channel status/data length, call causes, access
+  technology, network rejection, data connection status change, slices
+  status, and known objects with unknown TLVs preserved raw); tolerates
+  known non-compliant legacy-card quirks
 - TERMINAL CAPABILITY (TS 102 221 §11.1.19) — terminal power supply
   (voltage class, maximum current, clock), extended logical channels,
   additional interfaces (UICC-CLF) and eUICC device capabilities
   (SGP.22/SGP.32)
-- SMS TPDU — SMS-DELIVER/SUBMIT, SCTS timestamps, UDH information elements
+- SMS TPDU — SMS-DELIVER/SUBMIT, **SMS-STATUS-REPORT** (TP-RA/TP-DT/TP-ST
+  and optional TP-PI fields), **SMS-COMMAND** (TP-CT/TP-MN/TP-DA/TP-CD),
+  SCTS timestamps, UDH information elements (incl. SMSC control parameters
+  and UDH source); **multi-part concatenation reassembly** across trace
+  messages for text and for SCP80 secured packets split over several SMS
 - SCP80 OTA secured packets — SPI bits (ciphering, PoR requirement/mode,
   RC/CC/DS, counter), KIc/KID algorithm + key set, TAR, CNTR/PCNTR;
   Response Packet (PoR) decode on GET RESPONSE; **optional client-side
@@ -551,9 +558,19 @@ prompt).
   are ciphertext and labeled as such); the secured application message is
   decoded as a stream of **C-APDUs** (SELECT, UPDATE BINARY, …) with
   full CLA/INS/P1/P2/Lc/Le breakdown — plaintext immediately, or after
-  decryption for ciphered packets
+  decryption for ciphered packets; **push-SMS triggers** are decoded from
+  the secured data (GP RAM-over-HTTP administration trigger parameters —
+  connection/OPEN CHANNEL objects, security, retry policy, HTTP POST
+  parameters — and TS 102 226 PUSH commands, compact or in an `AA`/`AE`
+  Command Scripting template). Plaintext triggers are decoded inline; for
+  ciphered packets the browser sends only the decrypted payload to
+  `POST /api/decode/scp80-data` for the same decode (the key is never sent
+  to the server)
 - ATR parse (clock-rate conversion, Fi/Di, T-bitmask, truncated-ATR safe)
-  and FCP/FCI TLV; the historical bytes are decoded as the UICC's
+  and FCP/FCI TLV; FCP decoding follows TS 102 221 Table 11.5 (including
+  RFU `b8=1` and blank file-type rows), preserves every data object in
+  `objects`, and on a malformed/truncated FCP keeps the partial fields plus
+  an explicit `error`; the historical bytes are decoded as the UICC's
   COMPACT-TLV objects (TS 102 221 §6.3.1) — card service data, the **card
   capabilities** (ISO 7816-4 §8.1.1.2.7 Table 88: the assignment methods
   and the announced maximum number of logical channels, `8 or more` for the

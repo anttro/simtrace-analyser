@@ -9,21 +9,30 @@ The UI is then served at http://127.0.0.1:8081/.  If your system Python is
 externally managed (PEP 668 — common on Arch and Fedora), install into a
 virtual environment first (`python3 -m venv .venv && . .venv/bin/activate`).
 
-**Highlights in 2.8.0**
+**Highlights in 2.9.0**
 
-- Expanded EF content decoding: DF-aware dispatch (SIM EF.SST vs USIM
-  EF.UST, SIM/USIM EF.ECC, SIM/USIM/ISIM EF.AD), new EST/CBMID/LOCIGPRS/
-  LND/SUME/PBR decoders, structured EF.ARR rules, and spec-correct fixes
-  for SMSP, ACC, PLMNwAcT access technology, BDN, HPPLMN, FPLMN, PNN, SPN
-  and UST services 147–150.
-- FCP/FCI decoding now handles the `6F` FCI wrapper and `A5` tolerance,
-  decodes the `C6` PS template/PIN bitmap and decodes 2G SIM SELECT file
-  information.
-- STK/CAT decoding now covers BIP command objects (OPEN/SEND/RECEIVE DATA,
-  channel, bearer, buffer, APN, IPv4/IPv6, transport), GET INKEY/GET INPUT
-  flags and Default Text, Poll Interval Negotiation responses, and
-  TERMINAL RESPONSE additional-information/timer objects; unknown TLVs stay
-  visible raw.
+- SMS enrichment: SMS-STATUS-REPORT (TP-RA/TP-DT/TP-ST, TP-PI optional
+  fields, TP-MMS/TP-LP/TP-SRQ) and SMS-COMMAND (TP-CT/TP-MN/TP-DA/TP-CD,
+  TP-SRR) decoding, UDH SMSC control parameters/UDH source indicator, and
+  multi-part concatenation reassembly across trace messages — both text
+  and SCP80 secured packets split over several SMS (including the GSM
+  7-bit UDH fill-bit fix).
+- Richer ENVELOPE decoding: EVENT DOWNLOAD event-specific objects —
+  channel status and data length, call causes, corrected access-technology
+  table, Network Rejection (tracking/routing area, update/attach type,
+  rejection cause), Data Connection Status Change and Slices Status Change;
+  unknown TLVs stay visible raw.
+- Push-SMS trigger decoding: GP RAM-over-HTTP administration trigger
+  parameters (connection/OPEN CHANNEL objects, PSK security, retry policy,
+  HTTP POST parameters) and TS 102 226 PUSH commands (compact or `AA`/`AE`
+  Command Scripting template); works directly for plaintext secrets data
+  and, after the existing client-side key entry, via the stateless
+  `POST /api/decode/scp80-data` endpoint (only decrypted payload bytes are
+  sent; the key never leaves the browser).
+- FCP/FCI reporting: every data object is preserved in `objects`, malformed
+  or truncated FCPs keep partial fields plus an `error`, and the file
+  descriptor now follows TS 102 221 Table 11.5 for the RFU `b8=1` row and
+  blank file-type rows.
 
 The source archive is the same tree a clone would have: unzip it and run
 `./start.sh` (Linux/macOS) or `start.bat` (Windows).  Direct SIMtrace2 capture

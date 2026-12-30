@@ -1282,11 +1282,31 @@ PLI_TIMING_ADVANCE = 0x46
 PLI_BATTERY = 0x63
 PLI_SEARCH_MODE = 0x65
 
+# TS 102 223 V18.3.0 §8.61 pp. 182-183 — Access Technology values:
+# '00' GSM, '01' TIA/EIA-553-A, '02' TIA/EIA-136-270, '03' UTRAN,
+# '04' TETRA, '05' TIA-95-B, '06' cdma2000 1x, '07' cdma2000 HRPD,
+# '08' E-UTRAN, '09' eHRPD, '0A' 3GPP NG-RAN, '0B' 3GPP Satellite NG-RAN,
+# '0C' 3GPP Satellite E-UTRAN; others reserved.
 _ACCESS_TECH_NAMES = {
-    0x00: 'GSM', 0x01: 'ANSI-136 (TIA/EIA-553)', 0x02: 'IS-136 (TIA/EIA-136)',
-    0x03: 'UTRAN', 0x04: 'TETRA', 0x05: 'cdma2000 1xRTT',
-    0x06: 'cdma2000 HRPD', 0x07: 'E-UTRAN', 0x08: 'eHRPD', 0x0A: 'NR',
+    0x00: 'GSM',
+    0x01: 'TIA/EIA-553-A',
+    0x02: 'TIA/EIA-136-270',
+    0x03: 'UTRAN',
+    0x04: 'TETRA',
+    0x05: 'TIA-95-B',
+    0x06: 'cdma2000 1x',
+    0x07: 'cdma2000 HRPD',
+    0x08: 'E-UTRAN',
+    0x09: 'eHRPD',
+    0x0A: '3GPP NG-RAN',
+    0x0B: '3GPP Satellite NG-RAN',
+    0x0C: '3GPP Satellite E-UTRAN',
 }
+
+
+def _decode_access_technology(value):
+    """Decode a list/string of Access Technology bytes (TS 102 223 §8.61)."""
+    return ', '.join(_ACCESS_TECH_NAMES.get(b, f'0x{b:02X}') for b in value)
 
 _BATTERY_NAMES = {
     0x00: 'very low', 0x01: 'low', 0x02: 'average', 0x03: 'good', 0x05: 'full',
@@ -1339,8 +1359,8 @@ def _decode_local_info(tag, value):
         lang = value.decode('ascii', 'replace').strip() or value.hex().upper()
         return {'label': 'Language', 'value': lang}
     elif tag == PLI_ACCESS_TECH:
-        names = [_ACCESS_TECH_NAMES.get(b, f'0x{b:02X}') for b in value]
-        return {'label': 'Access technology', 'value': ', '.join(names)}
+        return {'label': 'Access technology',
+                'value': _decode_access_technology(value)}
     elif tag == PLI_TIMING_ADVANCE:
         if len(value) >= 2:
             status = _ME_STATUS_NAMES.get(value[0], f'0x{value[0]:02X}')
@@ -1469,18 +1489,31 @@ def _decode_file_descriptor(value):
     (1 byte).  The record fields are mandatory for linear-fixed/cyclic files
     and "otherwise they are not applicable".
 
-    b7 = shareable; b6-b4 = file type; b3-b1 = EF structure (or, for
-    b6-b4 = 111, the DF/ADF vs BER-TLV distinction per Table 11.5).
+    b8 = 1 is an RFU row for the whole byte (Table 11.5, p. 91); no b7/b6/b3
+    field is interpreted.  With b8 = 0: b7 = shareable; b6-b4 = file type;
+    b3-b1 = EF structure (or, for b6-b4 = 111, the DF/ADF vs BER-TLV
+    distinction per Table 11.5).  The file-type rows 010/011/101/110 are
+    blank in the table (no meaning defined), so neither 'file_type' nor
+    'structure' is emitted for them.
     """
     if not value:
         return {}
     b = value[0]
+    result = {'descriptor_byte': f'{b:02X}'}
+    if b & 0x80:
+        # Table 11.5: the b8=1 row is RFU for the whole byte; the b7/b6/b3
+        # fields are not applicable.
+        result['file_type'] = 'RFU'
+        if len(value) >= 2:
+            result['data_coding'] = f'0x{value[1]:02X}'
+        return result
     ft = (b >> 3) & 0x07  # bits b6-b4 = file type (1-based; 0-based 5..3)
     structure = b & 0x07  # bits b3-b1
-    result = {
-        'shareable': 'shareable' if (b & 0x40) else 'not shareable',
-        'file_type': _FILE_TYPES.get(ft, 'RFU'),
-    }
+    result['shareable'] = 'shareable' if (b & 0x40) else 'not shareable'
+    # Table 11.5 file-type rows: 000 Working EF, 001 Internal EF, 100 RFU,
+    # 111 special rows; 010/011/101/110 are blank (no meaning defined).
+    if ft in _FILE_TYPES:
+        result['file_type'] = _FILE_TYPES[ft]
     if ft == 0b111:
         # Table 11.5's dedicated rows: b3-b1 = 000 -> DF or ADF,
         # b3-b1 = 001 -> BER-TLV structure (0x39 non-shareable / 0x79
@@ -1492,6 +1525,8 @@ def _decode_file_descriptor(value):
             result['structure'] = 'BER-TLV'
         else:
             result['file_type'] = 'RFU'
+    elif ft == 0b100:
+        result['file_type'] = 'RFU'
     elif ft in (0b000, 0b001):  # Working EF / Internal EF
         # A blank structure row (011/101) leaves 'structure' unset.
         if structure in _EF_STRUCTURES:
@@ -1562,6 +1597,44 @@ def _decode_ps_template(value):
     return pins
 
 
+def _scan_tlv(data):
+    """Tolerant BER-TLV walk with a structural diagnostic.
+
+    Returns ``(tlvs, partial, error)``: *tlvs* are the complete
+    ``(tag, length, value)`` entries, *partial* is ``(tag, declared_length,
+    available_value)`` when the first incomplete TLV had a readable header
+    (otherwise None), and *error* describes the first structural problem
+    (truncated header/value, trailing bytes, indefinite length) or is None.
+    On a clean buffer this is identical to ``parse_tlv``.
+    """
+    tlvs = []
+    i = 0
+    n = len(data)
+    while i < n:
+        tag = data[i]
+        if i + 1 >= n:
+            return tlvs, None, f'trailing incomplete bytes: {data[i:].hex().upper()}'
+        length = data[i + 1]
+        pos = i + 2
+        if length & 0x80:
+            num_len = length & 0x7F
+            if num_len == 0:
+                return tlvs, None, f'TLV {tag:02X} has indefinite length'
+            if pos + num_len > n:
+                return tlvs, None, f'TLV {tag:02X} truncated length field'
+            declared = int.from_bytes(data[pos:pos + num_len], 'big')
+            pos += num_len
+        else:
+            declared = length
+        avail = n - pos
+        if declared > avail:
+            return tlvs, (tag, declared, data[pos:n]), \
+                f'TLV {tag:02X} declares {declared} bytes, only {avail} available'
+        tlvs.append((tag, declared, data[pos:pos + declared]))
+        i = pos + declared
+    return tlvs, None, None
+
+
 def _decode_fcp(data):
     """Decode an FCP/FCI/FMD template.
 
@@ -1575,17 +1648,38 @@ def _decode_fcp(data):
     - length 1 → SFI = value >> 3 (bits b8..b4);
     - length 0 → file does not support SFI;
     - absent   → SFI = 5 LSBs of the FID (only if in range 1..30).
+
+    ``objects`` maps every top-level data object tag (uppercase hex) to its
+    value hex (first occurrence wins; unknown/ISO-only tags preserved).
+    ``error`` is only present when the TLV structure is malformed/truncated;
+    the decode still fills whatever fields are available.
     """
     result = {}
     fid = None
     sfi_seen = False
+    error = None
 
-    def flatten(items):
+    def note_error(err):
+        nonlocal error
+        if err and error is None:
+            error = err
+
+    def flatten(raw, depth=0):
         flat = []
         template = None
-        for tag, _length, value in items:
+        if depth > 8:  # guard against pathological nesting
+            note_error('template nesting too deep')
+            return flat, template
+        items, partial, err = _scan_tlv(raw)
+        note_error(err)
+        entries = list(items)
+        if partial and partial[0] in (0x62, 0x64, 0x6F):
+            # Outer template declares more than is present: decode the
+            # available bytes as a partial template body.
+            entries.append(partial)
+        for tag, _length, value in entries:
             if tag in (0x62, 0x64, 0x6F):
-                sub, _sub_template = flatten(parse_tlv(value))
+                sub, _sub_template = flatten(value, depth + 1)
                 flat.extend(sub)
                 if tag == 0x6F:
                     template = 'FCI'
@@ -1595,13 +1689,14 @@ def _decode_fcp(data):
                 flat.append((tag, value))
         return flat, template
 
-    flat, template = flatten(parse_tlv(data))
+    flat, template = flatten(data)
     # Tolerate an A5 proprietary wrapper when the top level has no known FCP
     # data object and A5 contains them.
     if not any(t in (0x80, 0x82, 0x83, 0x84) for t, _v in flat):
         for t, v in flat:
             if t == 0xA5:
-                inner = parse_tlv(v)
+                inner, _partial, err = _scan_tlv(v)
+                note_error(err)
                 if any(tt in (0x80, 0x82, 0x83, 0x84)
                        for tt, _ll, _vv in inner):
                     flat = [(tt, vv) for tt, _ll, vv in inner]
@@ -1609,8 +1704,19 @@ def _decode_fcp(data):
                 break
     if template:
         result['template'] = template
-
+    objects = {}
     for tag, value in flat:
+        key = f'{tag:02X}'
+        if key not in objects:
+            objects[key] = value.hex().upper()
+    result['objects'] = objects
+
+    seen = set()
+    for tag, value in flat:
+        key = f'{tag:02X}'
+        if key in seen:
+            continue  # first occurrence wins, matching the objects map
+        seen.add(key)
         if tag == 0x82:
             result['file_descriptor'] = _decode_file_descriptor(value)
         elif tag == 0x83:
@@ -1650,6 +1756,8 @@ def _decode_fcp(data):
         if ft != 'DF or ADF':
             sfi = int(fid, 16) & 0x1F
             result['sfi'] = sfi if 1 <= sfi <= 30 else None
+    if error:
+        result['error'] = error
     return result
 
 
@@ -1913,14 +2021,33 @@ GSM7_EXTENSION = {
 }
 
 
-def _decode_gsm7(data, num_chars):
-    """Unpack GSM 7-bit packed septets and decode to text."""
+def _decode_gsm7(data, num_chars, skip_bits=0):
+    """Unpack GSM 7-bit packed septets and decode to text.
+
+    *skip_bits* skips fill bits before the data septets.  TS 23.040 V19.0.0
+    §9.2.3.24 Figure 9.2.3.24(a) p. 73 + p. 75: "If 7 bit data is used and
+    the TP-UD-Header does not finish on a septet boundary then fill bits are
+    inserted after the last Information Element Data octet up to the next
+    septet boundary..."; §9.2.3.16 p. 69: TP-UDL counts the header septets
+    including padding plus the data septets.  Non-UDHI callers keep the
+    default 0.
+    """
     septets = []
     bitbuf = 0
     bitcount = 0
+    skip = skip_bits
     for byte in data:
         bitbuf |= byte << bitcount
         bitcount += 8
+        if skip:
+            if bitcount <= skip:
+                skip -= bitcount
+                bitbuf = 0
+                bitcount = 0
+                continue
+            bitbuf >>= skip
+            bitcount -= skip
+            skip = 0
         while bitcount >= 7:
             septets.append(bitbuf & 0x7F)
             bitbuf >>= 7
@@ -2095,8 +2222,67 @@ def _decode_udh(udh):
         elif iei == 0x05 and length >= 4:  # application port, 16-bit
             el['data'] = {'dest_port': int.from_bytes(data[:2], 'big'),
                           'orig_port': int.from_bytes(data[2:4], 'big')}
+        elif iei == 0x06 and length >= 1:  # SMSC control parameters
+            # TS 23.040 V19.0.0 §9.2.3.24.5 pp. 80-81 (1 octet).
+            b = data[0]
+            el['data'] = {
+                'raw': data.hex().upper(),
+                'selective_status_report': bool(b & 0x01),
+                'permanent_error_no_more_retries': bool(b & 0x02),
+                'temporary_error_no_more_retries': bool(b & 0x04),
+                'temporary_error_sc_still_retrying': bool(b & 0x08),
+                'cancel_srr_for_concatenated': bool(b & 0x40),
+                'include_original_udh_in_status_report': bool(b & 0x80),
+            }
+        elif iei == 0x07 and length >= 1:  # UDH source indicator
+            # TS 23.040 V19.0.0 §9.2.3.24.6 p. 81 (1 octet).
+            v = data[0]
+            el['data'] = {
+                'raw': data.hex().upper(),
+                'indicator': v,
+                'source': {0x01: 'original sender',
+                           0x02: 'original receiver',
+                           0x03: 'SMSC'}.get(v, f'reserved (0x{v:02X})'),
+            }
         elements.append(el)
     return elements
+
+
+def _extract_concat(udh):
+    """Return concatenation metadata from a decoded UDH list, or None.
+
+    TS 23.040 V19.0.0 §9.2.3.24.1 p. 77 (8-bit reference, IEI 0x00) and
+    §9.2.3.24.8 p. 82 (16-bit reference, IEI 0x08): max = 0 means "receiving
+    entity shall ignore the whole Information Element"; seq = 0 or seq > max
+    likewise ignores the whole IE.  An invalid IE is skipped while later
+    concatenation IEs are still considered.
+    """
+    for el in udh or []:
+        d = el.get('data')
+        if not isinstance(d, dict):
+            continue
+        if 'reference' not in d or 'max' not in d or 'seq' not in d:
+            continue
+        try:
+            iei = int(str(el.get('iei', '')).lower().replace('0x', ''), 16)
+        except ValueError:
+            continue
+        ref, mx, seq = d['reference'], d['max'], d['seq']
+        if not (isinstance(ref, int) and isinstance(mx, int)
+                and isinstance(seq, int)):
+            continue
+        if not (1 <= mx <= 255 and 1 <= seq <= mx):
+            continue
+        length = el.get('length')
+        if iei == 0x00 and isinstance(length, int) and length >= 3:
+            if not (0 <= ref <= 255):
+                continue
+            return {'reference': ref, 'max': mx, 'seq': seq, 'kind': '8-bit'}
+        if iei == 0x08 and isinstance(length, int) and length >= 4:
+            if not (0 <= ref <= 65535):
+                continue
+            return {'reference': ref, 'max': mx, 'seq': seq, 'kind': '16-bit'}
+    return None
 
 
 def _decode_vp_relative(v):
@@ -2217,8 +2403,76 @@ def _decode_dcs_text(raw):
     return _decode_gsm7_octets(data)
 
 
+# TS 23.040 V19.0.0 §9.2.3.15 pp. 68-69 — TP-ST values in SMS-STATUS-REPORT.
+_STATUS_REPORT_NAMES = {
+    0: 'received by SME',
+    1: 'forwarded by SC to SME, unable to confirm delivery',
+    2: 'replaced by SC',
+    32: 'Congestion',
+    33: 'SME busy',
+    34: 'No response from SME',
+    35: 'Service rejected',
+    36: 'Quality of service not available',
+    37: 'Error in SME',
+    64: 'Remote procedure error',
+    65: 'Incompatible destination',
+    66: 'Connection rejected by SME',
+    67: 'Not obtainable',
+    68: 'Quality of service not available',
+    69: 'No interworking available',
+    70: 'SM Validity Period Expired',
+    71: 'SM Deleted by originating SME',
+    72: 'SM Deleted by SC Administration',
+    73: 'SM does not exist',
+    96: 'Congestion',
+    97: 'SME busy',
+    98: 'No response from SME',
+    99: 'Service rejected',
+    100: 'Quality of service not available',
+    101: 'Error in SME',
+}
+
+
+def _decode_status_report_status(code):
+    """Name for an SMS-STATUS-REPORT TP-ST octet (TS 23.040 §9.2.3.15)."""
+    name = _STATUS_REPORT_NAMES.get(code)
+    if name:
+        return name
+    if code >= 128:
+        return 'reserved'
+    if 3 <= code <= 15 or 38 <= code <= 47 or 74 <= code <= 79 \
+            or 102 <= code <= 111:
+        return 'reserved'
+    if 16 <= code <= 31 or 48 <= code <= 63 or 80 <= code <= 95 \
+            or 112 <= code <= 127:
+        return 'SC-specific'
+    return 'reserved'
+
+
+# TS 23.040 V19.0.0 §9.2.3.19 p. 70 — TP-CT values in SMS-COMMAND.
+_COMMAND_TYPE_NAMES = {
+    0: 'Enquiry relating to previously submitted short message',
+    1: 'Cancel Status Report Request',
+    2: 'Delete previously submitted Short Message',
+    3: 'Enable Status Report Request',
+}
+
+
+def _decode_command_type(ct):
+    """Name for an SMS-COMMAND TP-CT octet (TS 23.040 §9.2.3.19 p. 70)."""
+    if ct in _COMMAND_TYPE_NAMES:
+        return _COMMAND_TYPE_NAMES[ct]
+    if 4 <= ct <= 31:
+        return 'reserved'
+    if 0x20 <= ct <= 0xDF:
+        return 'unknown'
+    if 0xE0 <= ct <= 0xFF:
+        return 'SC-specific'
+    return 'unknown'
+
+
 def _decode_sm_tpdu(data):
-    """Decode a GSM 03.40 (TS 23.040) SM TPDU (SMS-DELIVER / SMS-SUBMIT)."""
+    """Decode a GSM 03.40 (TS 23.040) SM TPDU."""
     if not data:
         return {}
     mti = data[0] & 0x03
@@ -2291,6 +2545,126 @@ def _decode_sm_tpdu(data):
             udl = data[i]
             i += 1
             result = _decode_ud(data[i:], udl, result.get('dcs', 0), udhi, result)
+    elif mti == 2:  # SMS-STATUS-REPORT (TS 23.040 §9.2.2.3 pp. 59-61)
+        try:
+            b0 = data[0]
+            result['mm'] = bool(b0 & 0x04)   # bit2 TP-MMS
+            result['lp'] = bool(b0 & 0x08)   # bit3 TP-LP
+            result['srq'] = bool(b0 & 0x20)  # bit5 TP-SRQ
+            i = 1
+            if i < len(data):
+                result['mr'] = data[i]
+                i += 1
+            if i < len(data):
+                ra_len = data[i]
+                i += 1
+                ra_bytes = 1 + (ra_len + 1) // 2
+                result['ra'] = _decode_bcd_address(data[i:i + ra_bytes])
+                i += ra_bytes
+            if i + 7 <= len(data):
+                scts = _decode_datetime(data[i:i + 7])
+                if scts:
+                    result['scts'] = scts
+            i += 7
+            if i + 7 <= len(data):
+                dt = _decode_datetime(data[i:i + 7])
+                if dt:
+                    result['dt'] = dt
+            i += 7
+            if i < len(data):
+                st = data[i]
+                i += 1
+                result['status_code'] = st
+                result['status_name'] = _decode_status_report_status(st)
+            if i < len(data):
+                # Optional TP-PI + TP-PID/TP-DCS/TP-UDL/TP-UD
+                # (TS 23.040 §9.2.3.27 p. 109).
+                pi = data[i]
+                i += 1
+                pi_bytes = [pi]
+                pid_present = bool(pi & 0x01)
+                dcs_present = bool(pi & 0x02)
+                udl_present = bool(pi & 0x04)
+                ext = pi & 0x80
+                while ext and i < len(data):
+                    more = data[i]
+                    i += 1
+                    pi_bytes.append(more)
+                    pid_present = pid_present or bool(more & 0x01)
+                    dcs_present = dcs_present or bool(more & 0x02)
+                    udl_present = udl_present or bool(more & 0x04)
+                    ext = more & 0x80
+                result['pi'] = ' '.join(f'{p:02X}' for p in pi_bytes)
+                dcs_val = None
+                if pid_present and i < len(data):
+                    result['pid'] = data[i]
+                    i += 1
+                    pid_name = _decode_pid(result['pid'])
+                    if pid_name:
+                        result['pid_name'] = pid_name
+                if dcs_present and i < len(data):
+                    dcs_val = data[i]
+                    i += 1
+                if udl_present and i < len(data):
+                    if dcs_val is None:
+                        dcs_val = 0x00  # DCS defaults to 7-bit default alphabet
+                    result['dcs'] = dcs_val
+                    result['dcs_info'] = _decode_dcs_full(dcs_val)
+                    result['encoding'] = result['dcs_info']['encoding']
+                    result['msg_class'] = result['dcs_info']['msg_class']
+                    udl = data[i]
+                    i += 1
+                    result = _decode_ud(data[i:], udl, dcs_val, udhi, result)
+                elif dcs_val is not None:
+                    result['dcs'] = dcs_val
+                    result['dcs_info'] = _decode_dcs_full(dcs_val)
+                    result['encoding'] = result['dcs_info']['encoding']
+                    result['msg_class'] = result['dcs_info']['msg_class']
+        except Exception:
+            pass
+    elif mti == 3:  # SMS-COMMAND (TS 23.040 §9.2.2.4 pp. 61-62)
+        try:
+            result['srr'] = bool(data[0] & 0x20)  # bit5 TP-SRR
+            i = 1
+            if i < len(data):
+                result['mr'] = data[i]
+                i += 1
+            if i < len(data):
+                result['pid'] = data[i]
+                pid_name = _decode_pid(result['pid'])
+                if pid_name:
+                    result['pid_name'] = pid_name
+                i += 1
+            if i < len(data):
+                ct = data[i]
+                i += 1
+                result['ct'] = ct
+                result['ct_name'] = _decode_command_type(ct)
+            if i < len(data):
+                result['mn'] = data[i]
+                i += 1
+            if i < len(data):
+                da_len = data[i]
+                i += 1
+                da_bytes = 1 + (da_len + 1) // 2
+                result['da'] = _decode_bcd_address(data[i:i + da_bytes])
+                i += da_bytes
+            if i < len(data):
+                cdl = data[i]
+                i += 1
+                result['cdl'] = cdl
+                cd = data[i:i + cdl]
+                result['cd'] = cd.hex().upper()
+                if udhi and cd:
+                    udhl = cd[0]
+                    result['udhl'] = udhl
+                    udh = _decode_udh(cd[1:1 + udhl])
+                    result['udh'] = udh
+                    concat = _extract_concat(udh)
+                    if concat:
+                        result['concat'] = concat
+        except Exception:
+            pass
 
     return result
 
@@ -2405,6 +2779,14 @@ def _decode_secured_packet(body):
     result['kid'] = {'key': kid >> 4, 'algo': kid_algo}
     if rc_cc_ds:
         result['rc_cc_ds'] = rc_cc_ds.hex().upper()
+    if not ciphered and data:
+        # The secured data is plaintext only when SPI1.b3 = 0; when ciphered
+        # it is ciphertext (TS 102 225 Table 2 note 1), so never attempt to
+        # interpret it here.  Recognized payloads: GP RAM-over-HTTP admin
+        # trigger (GP v2.2-B §4.7) and TS 102 226 PUSH commands.
+        command_data = decode_scp80_command_data(data)
+        if command_data is not None:
+            result['command_data'] = command_data
     return result
 
 
@@ -2465,8 +2847,28 @@ def _decode_ud(ud, udl, dcs, udhi, result):
         result['udh'] = _decode_udh(ud_data[1:1 + udhl])
         udh_ieis = _udh_ieis(ud_data[1:1 + udhl])
         body = ud_data[1 + udhl:]
+        # Raw post-UDH message-data bytes (used by concatenated-SMS reassembly).
+        result['segment'] = body.hex().upper()
+        concat = _extract_concat(result['udh'])
+        if concat:
+            result['concat'] = concat
 
-    if pid == 0x7F or 0x70 in udh_ieis:  # secured Command Packet
+    secured_cmd = pid == 0x7F or 0x70 in udh_ieis
+    secured_resp = 0x71 in udh_ieis
+    if 'concat' in result and (secured_cmd or secured_resp):
+        # TS 31.115 V18.0.0 §4.3 pp. 9-10: a concatenated Command Packet is
+        # split into component parts; the first carries the CPI/CPL/command
+        # header and the continuation parts only the concatenation header.
+        # Do not parse a fragment as a secured packet — keep its raw bytes
+        # for reassembly (re-parsing continuation bytes produces bogus
+        # CPL/CHL/TAR values).
+        result['secured_hint'] = 'response' if secured_resp else 'command'
+        result['payload'] = body.hex().upper()
+        if pid == 0x7F:
+            result['pid_name'] = 'SIM data download (secured packet)'
+        return result
+
+    if secured_cmd:  # secured Command Packet
         if pid == 0x7F:
             result['pid_name'] = 'SIM data download (secured packet)'
         secured = _decode_secured_packet(body)
@@ -2475,7 +2877,7 @@ def _decode_ud(ud, udl, dcs, udhi, result):
             result['payload'] = secured['raw']
         return result
 
-    if 0x71 in udh_ieis:  # secured Response Packet (PoR)
+    if secured_resp:  # secured Response Packet (PoR)
         rp = _decode_response_packet(body)
         result['response_packet'] = rp
         if 'raw' in rp:
@@ -2486,7 +2888,10 @@ def _decode_ud(ud, udl, dcs, udhi, result):
         if encoding == 'GSM 7-bit':
             fill_bits = (udhl + 1) * 8
             n = udl - ((fill_bits + 6) // 7)
-            result['text'] = _decode_gsm7(body, n)
+            # TS 23.040 V19.0.0 §9.2.3.24 Figure 9.2.3.24(a) p. 73 + p. 75:
+            # fill bits pad the header to the next septet boundary.
+            skip = (7 - fill_bits % 7) % 7
+            result['text'] = _decode_gsm7(body, n, skip_bits=skip)
             result['payload'] = body.hex().upper()
         elif encoding == 'UCS2':
             result['text'] = body[:udl].decode('utf-16-be', errors='replace')
@@ -2508,6 +2913,117 @@ def _decode_ud(ud, udl, dcs, udhi, result):
                 result['text'] = text
 
     return result
+
+
+def _sms_tpdu_candidates(decoded):
+    """Return SMS TPDU dicts carried in a decoded message."""
+    if not isinstance(decoded, dict):
+        return []
+    out = []
+    for key in ('cmd', 'file'):
+        sub = decoded.get(key)
+        if not isinstance(sub, dict):
+            continue
+        tpdu = sub.get('tpdu')
+        if isinstance(tpdu, dict):
+            out.append(tpdu)
+        enc = sub.get('encapsulated')
+        if isinstance(enc, dict) and isinstance(enc.get('tpdu'), dict):
+            out.append(enc['tpdu'])
+    if isinstance(decoded.get('tpdu'), dict):
+        out.append(decoded['tpdu'])
+    return out
+
+
+def _sms_part_bytes(part):
+    """Raw post-UDH segment bytes of one stored part (or None)."""
+    h = part.get('segment')
+    if h is None:
+        h = part.get('payload')
+    if not isinstance(h, str):
+        return None
+    try:
+        return bytes.fromhex(h)
+    except ValueError:
+        return None
+
+
+def update_sms_reassembly(decoded, state):
+    """Feed a decoded message's SMS TPDUs into concatenated-SMS reassembly.
+
+    *state* is a mutable pending-parts dict (per channel, cleared on a state
+    reset).  Returns True when a completing part was annotated (so the caller
+    recomputes the summary).
+
+    Concatenation rules: TS 23.040 V19.0.0 §9.2.3.24.1 pp. 76-77 and
+    §9.2.3.24.8 pp. 81-82 (concatenation IEs), §9.2.3.24 p. 72/74 (UDH is a
+    per-segment header; reassembly combines the message data, not the UDH),
+    TS 23.040 TP-UDL p. 69 (UDL counts septets/octets per DCS).
+    TS 31.115 V18.0.0 §4.3 pp. 9-10: a concatenated Command Packet's first
+    part carries the CPI/CPL/command header and continuation parts only the
+    concatenation header; ciphering is applied before segmentation.
+    """
+    if not isinstance(decoded, dict) or not isinstance(state, dict):
+        return False
+    changed = False
+    for tpdu in _sms_tpdu_candidates(decoded):
+        try:
+            if _reassemble_one_sms(tpdu, state):
+                changed = True
+        except Exception:
+            continue
+    return changed
+
+
+def _reassemble_one_sms(tpdu, state):
+    concat = tpdu.get('concat')
+    if not isinstance(concat, dict):
+        return False
+    ref = concat.get('reference')
+    mx = concat.get('max')
+    seq = concat.get('seq')
+    if not isinstance(ref, int) or not isinstance(mx, int) \
+            or not isinstance(seq, int):
+        return False
+    if mx < 1 or mx > 255 or seq < 1 or seq > mx:
+        return False
+    mti = tpdu.get('mti')
+    if mti == 'SMS-DELIVER':
+        peer = tpdu.get('oa')
+    elif mti == 'SMS-SUBMIT':
+        peer = tpdu.get('da')
+    else:
+        peer = tpdu.get('oa') or tpdu.get('da') or tpdu.get('ra') or ''
+    key = (mti, peer, ref, mx, concat.get('kind'))
+    part_text = tpdu['text'] if 'text' in tpdu else None
+    part = {
+        'text': part_text,
+        'bytes': _sms_part_bytes(tpdu),
+        'secured_hint': tpdu.get('secured_hint'),
+    }
+    group = state.setdefault(key, {})
+    group[seq] = part  # repeated parts replace the stored seq
+    if not all(s in group for s in range(1, mx + 1)):
+        return False
+    parts = [group[s] for s in range(1, mx + 1)]
+    info = {'reference': ref, 'max': mx, 'parts': mx, 'complete': True}
+    texts = [p.get('text') for p in parts]
+    if all(isinstance(t, str) for t in texts):
+        info['text'] = ''.join(texts)
+    raw_parts = [p.get('bytes') for p in parts]
+    raw_ok = all(isinstance(b, (bytes, bytearray)) for b in raw_parts)
+    joined = b''.join(raw_parts) if raw_ok else None
+    if joined is not None and 'text' not in info:
+        info['payload'] = joined.hex().upper()
+    hints = [p.get('secured_hint') for p in parts]
+    if joined is not None:
+        if 'response' in hints:
+            tpdu['response_packet'] = _decode_response_packet(joined)
+        elif 'command' in hints:
+            tpdu['secured'] = _decode_secured_packet(joined)
+    tpdu['reassembled'] = info
+    state.pop(key, None)
+    return True
 
 
 def _decode_cb_page(value):
@@ -2536,6 +3052,317 @@ def _decode_cb_page(value):
     }
 
 
+# ─────────── EVENT DOWNLOAD event-specific data objects ───────────
+# TS 102 223 V18.3.0: Channel status §8.56 pp. 179-180; Channel data length
+# §8.54 p. 179 / §7.5.10.2 p. 130; Call cause §7.5.3.2 p. 125 / §8.26 p. 169;
+# Access technology §7.5.12.2 p. 132 / §8.61 pp. 182-183; Date-Time and Time
+# zone §8.39 pp. 174-175.
+# TS 31.111 V18.12.0: §7.5.2.2 pp. 77-78 / §9.3 pp. 146-147 (Network
+# Rejection: Update/Attach §8.92 pp. 120-121, Rejection cause §8.93
+# pp. 121-122, Routing area §8.91 p. 120, Tracking area §8.99 p. 125,
+# Extended rejection cause §8.136 p. 133, Extended information §8.155
+# pp. 142-143); §7.5.25.2 pp. 85-86 + §8.137/§8.138/§8.142 pp. 133-136
+# (Data Connection Status Change); §7.5.27.2 pp. 87-88 / §8.150 pp. 139-140
+# and §8.154 p. 142 (Slices Status Change).
+
+# TS 102 223 V18.3.0 §8.56 pp. 179-180 — Channel status additional info.
+_CHANNEL_STATUS_INFO = {
+    0x00: 'No further info can be given',
+    0x01: 'Not used',
+    0x02: 'Not used',
+    0x03: 'Not used',
+    0x04: 'Not used',
+    0x05: 'Link dropped (network failure or user cancellation)',
+}
+
+# TS 102 223 V18.3.0 §7.5.3.2 p. 125 / §8.26 p. 169; TS 24.008 V18.8.0
+# §10.5.4.11 / Table 10.5.122 pp. 579-580 and Table 10.5.123 p. 581.  Only
+# the well-supported sample value is named; unknown codes stay numeric.
+_CALL_CAUSE_NAMES = {17: 'User busy'}
+
+# TS 31.111 V18.12.0 §8.92 pp. 120-121 — Update/Attach/Registration type.
+_UPDATE_ATTACH_TYPES = {
+    0x00: 'normal Location Updating',
+    0x01: 'periodic Location Updating',
+    0x02: 'IMSI Attach',
+    0x03: 'GPRS Attach',
+    0x04: 'combined GPRS/IMSI Attach',
+    0x05: 'RA Updating',
+    0x06: 'combined RA/LA Updating',
+    0x07: 'combined RA/LA Updating with IMSI Attach',
+    0x08: 'periodic RA Updating',
+    0x09: 'EPS Attach',
+    0x0A: 'combined EPS/IMSI Attach',
+    0x0B: 'TA updating',
+    0x0C: 'combined TA/LA updating',
+    0x0D: 'combined TA/LA updating with IMSI attach',
+    0x0E: 'periodic updating',
+    0x0F: 'Initial Registration',
+    0x10: 'Mobility Registration updating',
+    0x11: 'Periodic Registration updating',
+}
+
+# TS 31.111 V18.12.0 §7.5.25.2 pp. 85-86 + §8.137/§8.138/§8.142 pp. 133-136
+# — Data Connection Status Change values.
+_DATA_CONNECTION_STATUS = {
+    0x00: 'successful',
+    0x01: 'rejected',
+    0x02: 'dropped/deactivated',
+}
+_DATA_CONNECTION_TYPES = {0x00: 'PDP', 0x01: 'PDN', 0x02: 'PDU'}
+# Generic labels chosen because the spec name depends on the connection
+# type (PDP/PDN vs PDU); TS 31.111 V18.12.0 §7.5.25.2 pp. 85-86 /
+# §8.142 pp. 133-136.
+_PDU_TYPES = {
+    0x00: 'IPv4',
+    0x01: 'IPv6',
+    0x03: 'IPv4v6',
+    0x04: 'Unstructured/PPP',
+    0x05: 'Non-IP/Ethernet',
+}
+
+# TS 31.111 V18.12.0 §7.5.27.2 pp. 87-88 / §8.150 pp. 139-140.
+_SLICES_STATUS = {
+    0x01: 'Allowed',
+    0x02: 'Rejected',
+    0x04: 'Served',
+    0x81: 'Partially Allowed',
+    0x82: 'Partially Rejected',
+}
+
+
+def _decode_channel_status(value):
+    """Decode a Channel status data object (TS 102 223 V18.3.0 §8.56).
+
+    Two bytes: byte 1 bits 1-3 channel identifier (1..7; 0 = no channel
+    available), bits 4-7 RFU, bit 8 = 0 link not established / packet
+    service not activated, 1 link established / activated; byte 2
+    additional info ('00' no further info, '01'-'04' not used, '05' link
+    dropped, others reserved — raw code shown for reserved values).
+    Shared by the Channel status (0x0A) and Data available (0x09) events.
+    """
+    if len(value) < 2:
+        return None
+    b1, b2 = value[0], value[1]
+    return {
+        'channel': b1 & 0x07,
+        'established': bool(b1 & 0x80),
+        'info': _CHANNEL_STATUS_INFO.get(b2, f'0x{b2:02X}'),
+        'info_code': b2,
+        'raw': value.hex().upper(),
+    }
+
+
+def _decode_call_cause(value):
+    """Decode a Call cause value (TS 102 223 V18.3.0 §8.26 p. 169).
+
+    Zero-length value: "Radio Link Timeout is indicated by the Cause data
+    object having a value part of zero length (only the Tag and Length
+    components are sent)."  Otherwise the value is a TS 24.008 Cause IE
+    without IEI/length: e.g. E0 91 is the coding/location octet E0 and
+    cause octet 0x91 (bits 1-7 = 17 = 'User busy', Table 10.5.123 p. 581).
+    No multi-octet Call cause layout is defined in §8.26, so a non-final
+    first cause octet (b8 clear) or an unknown/short value stays raw only.
+    """
+    if not value:
+        return {'raw': '', 'name': 'Radio Link Timeout'}
+    result = {'raw': value.hex().upper()}
+    if len(value) >= 2 and (value[1] & 0x80):
+        code = value[1] & 0x7F
+        result['code'] = code
+        name = _CALL_CAUSE_NAMES.get(code)
+        if name:
+            result['name'] = name
+    return result
+
+
+def _decode_tracking_area(value):
+    """Decode Tracking Area Identification (TS 31.111 V18.12.0 §8.99 p. 125).
+
+    Length is exactly 5 bytes (PLMN + 2-byte TAC for E-UTRAN / Satellite
+    E-UTRAN) or 6 bytes (PLMN + 3-byte TAC for NG-RAN / Satellite NG-RAN).
+    """
+    if len(value) not in (5, 6):
+        return None
+    plmn = _decode_plmn(value[:3]) or {}
+    return {'mcc': plmn.get('mcc'), 'mnc': plmn.get('mnc'),
+            'tac': value[3:].hex().upper()}
+
+
+def _decode_routing_area(value):
+    """Decode Routing Area Identification (TS 31.111 V18.12.0 §8.91 p. 120).
+
+    Exactly PLMN (3) + LAC (2) + RAC (1) = 6 bytes.
+    """
+    if len(value) != 6:
+        return None
+    plmn = _decode_plmn(value[:3]) or {}
+    return {'mcc': plmn.get('mcc'), 'mnc': plmn.get('mnc'),
+            'lac': value[3:5].hex().upper(),
+            'rac': value[5:6].hex().upper()}
+
+
+def _decode_event_download_object(base, value, event_codes, result, raw_tlv):
+    """Decode one EVENT DOWNLOAD data object (TS 102 223 / TS 31.111)."""
+    v = value
+
+    def keep_raw():
+        raw_tlv.append({'tag': f'{base:02X}', 'value': v.hex().upper()})
+
+    net_rejection = 0x12 in event_codes
+    data_connection = 0x1D in event_codes
+    slices = 0x1F in event_codes
+
+    if base == _P_EVENT_LIST and v:
+        result['events'] = [EVENT_TYPES.get(e, f'0x{e:02X}') for e in v]
+        result['event_codes'] = list(v)
+    elif base == _P_DURATION:
+        d = _decode_duration(v)
+        if d:
+            result['duration'] = d
+        else:
+            keep_raw()
+    elif base == _P_LOCATION_STATUS:
+        if len(v) == 1:
+            result['location_status'] = LOCATION_STATUS.get(v[0], f'0x{v[0]:02X}')
+        else:
+            keep_raw()
+    elif base == _P_LOCAL_INFO:
+        li = _decode_local_info(PLI_LOCATION_INFO, v)
+        result['location_info'] = li['value'] if li else v.hex().upper()
+    elif base == _P_ADDRESS and v:  # caller's number (MT call)
+        result['caller'] = _decode_bcd_address(v)
+    elif base == _P_TRANSACTION_ID:
+        if v:
+            result['transaction_id'] = v[0]
+    elif base == _P_SUBADDRESS:
+        result['subaddress'] = v.hex().upper()
+    elif base == _P_CHANNEL_STATUS:
+        # TS 102 223 §8.56 pp. 179-180 — Channel status (also the Channel
+        # status 0x0A / Data available 0x09 event object).
+        cs = _decode_channel_status(v)
+        if cs is not None:
+            result['channel_status'] = cs
+        else:
+            keep_raw()
+    elif base == _P_CHANNEL_DATA_LENGTH:
+        # TS 102 223 §8.54 p. 179 / §7.5.10.2 p. 130 — one byte; 'FF'
+        # means more than 255 bytes available.
+        if len(v) == 1:
+            result['channel_data_length'] = v[0]
+            if v[0] == 0xFF:
+                result['channel_data_length_more'] = True
+        else:
+            keep_raw()
+    elif base == 0x1A:
+        # TS 102 223 §8.26 p. 169 — Call cause (Call disconnected).
+        result['call_cause'] = _decode_call_cause(v)
+    elif base == PLI_ACCESS_TECH:
+        # TS 102 223 §7.5.12.2 p. 132 + §8.61 pp. 182-183: one or more
+        # access technology bytes.
+        if v:
+            result['access_technology'] = _decode_access_technology(v)
+        else:
+            keep_raw()
+    elif net_rejection and base == 0x7D:
+        ta = _decode_tracking_area(v)
+        if ta is not None:
+            result['tracking_area'] = ta
+        else:
+            keep_raw()
+    elif net_rejection and base == 0x74:
+        # TS 31.111 V18.12.0 §8.92 pp. 120-121 — Update/Attach type.
+        if len(v) == 1:
+            code = v[0]
+            result['update_attach_type'] = _UPDATE_ATTACH_TYPES.get(
+                code, f'0x{code:02X}')
+        else:
+            keep_raw()
+    elif net_rejection and base == 0x75:
+        # TS 31.111 V18.12.0 §8.93 pp. 121-122 — Rejection cause code, one
+        # byte interpreted by the applicable NAS specification; keep '0xXX'.
+        if len(v) == 1:
+            result['rejection_cause'] = f'0x{v[0]:02X}'
+        else:
+            keep_raw()
+    elif net_rejection and base == 0x73:
+        ra = _decode_routing_area(v)
+        if ra is not None:
+            result['routing_area'] = ra
+        else:
+            keep_raw()
+    elif net_rejection and base == 0x57:
+        # TS 31.111 V18.12.0 §8.136 p. 133 — Extended rejection cause code
+        # (Network Rejection context only; in Slices events 57/D7 is an
+        # opaque slice-info container and stays in raw_tlv).
+        if len(v) == 1:
+            result['extended_rejection_cause'] = f'0x{v[0]:02X}'
+        else:
+            keep_raw()
+    elif net_rejection and base == 0x72:
+        # TS 31.111 V18.12.0 §8.155 pp. 142-143 — Extended information.
+        result['extended_info'] = v.hex().upper()
+    elif data_connection and base == 0x1D:
+        # TS 31.111 V18.12.0 §8.137 pp. 133-136 (Data connection status).
+        if len(v) == 1:
+            code = v[0]
+            result['data_connection_status'] = _DATA_CONNECTION_STATUS.get(
+                code, f'0x{code:02X}')
+        else:
+            keep_raw()
+    elif data_connection and base == 0x2A:
+        # TS 31.111 V18.12.0 §8.138 pp. 133-136 (Data connection type).
+        if len(v) == 1:
+            code = v[0]
+            result['data_connection_type'] = _DATA_CONNECTION_TYPES.get(
+                code, f'0x{code:02X}')
+        else:
+            keep_raw()
+    elif data_connection and base == 0x2E:
+        if len(v) == 1:
+            result['sm_cause'] = f'0x{v[0]:02X}'
+        else:
+            keep_raw()
+    elif base == 0x26:
+        # TS 102 223 §8.39 pp. 174-175 — Date-Time and Time zone (7 bytes,
+        # same TP-SCTS coding as _decode_datetime); unknown bytes raw hex.
+        if v:
+            dt = _decode_datetime(v)
+            result['datetime'] = dt if dt else v.hex().upper()
+        else:
+            keep_raw()
+    elif base == 0x47:
+        apn = _decode_bip_apn(v)
+        if apn is not None:
+            result['apn'] = apn
+        else:
+            keep_raw()
+    elif data_connection and base == 0x0B:
+        # TS 31.111 V18.12.0 §8.142 pp. 133-136: Data Connection status
+        # change context — PDP/PDN/PDU type, not an SMS TPDU.  Generic labels
+        # because the spec name depends on the connection type.
+        if len(v) == 1:
+            code = v[0]
+            result['pdu_type'] = _PDU_TYPES.get(code, f'0x{code:02X}')
+        else:
+            keep_raw()
+    elif slices and base == 0x55:
+        # TS 31.111 V18.12.0 §8.150 pp. 139-140 — Slices status.
+        if len(v) == 1:
+            code = v[0]
+            result['slices_status'] = _SLICES_STATUS.get(code, f'0x{code:02X}')
+        else:
+            keep_raw()
+    elif slices and base == 0x79:  # tag F9 / 79 (base 0x79)
+        # TS 31.111 V18.12.0 §8.154 p. 142 — Partial NSSAI; value coding is
+        # delegated to TS 24.501 (not in the pinned corpus) → raw hex.
+        result['partial_nssai'] = v.hex().upper()
+    elif base == 0x70:  # tag F0 / 70 — Last Envelope
+        result['last_envelope'] = True
+    else:
+        keep_raw()
+
+
 def _decode_envelope(body):
     """Decode an ENVELOPE command body (TS 102 223 / TS 31.111)."""
     tlvs = parse_tlv(body)
@@ -2557,6 +3384,12 @@ def _decode_envelope(body):
         return result
 
     inner = parse_tlv(value)
+    event_codes = []
+    if tag == 0xD6:  # EVENT DOWNLOAD — event codes are needed for context
+        for t, _l, v in inner:
+            if (t & 0x7F) == _P_EVENT_LIST and v:
+                event_codes = list(v)
+                break
     raw_tlv = []
     for t, _l, v in inner:
         base = t & 0x7F
@@ -2566,30 +3399,7 @@ def _decode_envelope(body):
                 result['device_ids'] = d
             continue
         if tag == 0xD6:  # EVENT DOWNLOAD
-            if base == _P_EVENT_LIST and v:
-                result['events'] = [EVENT_TYPES.get(e, f'0x{e:02X}') for e in v]
-                result['event_codes'] = list(v)
-            elif base == _P_DURATION:
-                d = _decode_duration(v)
-                if d:
-                    result['duration'] = d
-                else:
-                    raw_tlv.append({'tag': f'{base:02X}', 'value': v.hex().upper()})
-            elif base == _P_LOCATION_STATUS:
-                if v:
-                    result['location_status'] = LOCATION_STATUS.get(v[0], f'0x{v[0]:02X}')
-            elif base == _P_LOCAL_INFO:
-                li = _decode_local_info(PLI_LOCATION_INFO, v)
-                result['location_info'] = li['value'] if li else v.hex().upper()
-            elif base == _P_ADDRESS and v:  # caller's number (MT call)
-                result['caller'] = _decode_bcd_address(v)
-            elif base == _P_TRANSACTION_ID:
-                if v:
-                    result['transaction_id'] = v[0]
-            elif base == _P_SUBADDRESS:
-                result['subaddress'] = v.hex().upper()
-            else:
-                raw_tlv.append({'tag': f'{base:02X}', 'value': v.hex().upper()})
+            _decode_event_download_object(base, v, event_codes, result, raw_tlv)
         elif tag == 0xD5:  # MO SHORT MESSAGE CONTROL
             if base == _P_ADDRESS and v:
                 if 'smsc' not in result:
@@ -2834,6 +3644,382 @@ def _decode_bip_transport(value):
         'name': _BIP_TRANSPORT_PROTOCOLS.get(proto, f'protocol 0x{proto:02X}'),
         'port': int.from_bytes(value[1:3], 'big'),
     }
+
+
+# ───── SCP80 secured-data payloads: GP admin trigger / TS 102 226 PUSH ─────
+
+# GP v2.2 Amendment B (RAM over HTTP) version 1.1 §4.7 p. 16 / Table 4-3
+# p. 17: trigger TLV '81' (admin session triggering parameters) contains an
+# optional '83' (Security Domain parameters) with optional '84' connection,
+# '85' security, '86' retry policy and '89' HTTP POST parameters; '89'
+# contains optional '8A' host, '8B' agent ID (X-Admin-From) and '8C' URI.
+_PUSH_P2_NAMES = {
+    1: 'BIP channel opening',
+    2: 'CAT_TP link establishment',
+    3: 'TCP connection',
+    4: 'Identification Packet',
+}
+
+
+def _gp_text(value):
+    """Render a GP string field: ASCII when all printable, else hex."""
+    if all(0x20 <= b <= 0x7E for b in value):
+        return value.decode('ascii')
+    return value.hex().upper()
+
+
+def _decode_open_channel_objects(data):
+    """Decode COMPREHENSION-TLV objects of OPEN CHANNEL / PUSH data.
+
+    GP v2.2-B §4.7 / Table 4-5 p. 17: trigger '84' Connection parameters are
+    the direct set of COMPREHENSION-TLV objects needed to open the TCP
+    connection (the TS 102 223 OPEN CHANNEL objects, no nested GP wrapper).
+    TS 102 226 V18.5.0 §9.2.0-9.2.4 pp. 37-39: PUSH data objects reuse the
+    same coding (P2=01 OPEN CHANNEL objects; P2=02 transport level '3C/BC'
+    + optional buffer size '39/B9' + optional channel data '36/B6'; P2=03
+    bearer '35/B5', transport '3C/BC', destination address '3E/BE', optional
+    NAA '47/C7', optional text login/password '0D/8D'; P2=04 optional
+    channel data '36/B6').  Tags are matched with the CR bit masked off.
+    Malformed object data is preserved as {'raw': hex}.
+    """
+    tlvs, _partial, error = _scan_tlv(data) if data else ([], None, None)
+    if error is not None:
+        return {'raw': data.hex().upper()}
+    result = {}
+    text_strings = []
+    raw_tlv = []
+    for tag, _length, value in tlvs:
+        base = tag & 0x7F
+        if base == 0x01:
+            if len(value) >= 2:
+                result['command_number'] = value[0]
+                cmd_type = value[1]
+                result['command_type'] = cmd_type
+                result['command_name'] = CAT_COMMAND_TYPES.get(
+                    cmd_type, f'0x{cmd_type:02X}')
+                if len(value) >= 3:
+                    qualifier = value[2]
+                    result['qualifier'] = qualifier
+                    qname = _command_qualifier(cmd_type, qualifier)
+                    if qname:
+                        result['qualifier_name'] = qname
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif base == 0x02:
+            d = _decode_device_ids(value)
+            if d:
+                result['device_ids'] = d
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif base == 0x05:
+            result['alpha'] = _decode_annex_a(value)
+        elif base == 0x0D:
+            text_strings.append(_decode_dcs_text(value))
+        elif base == 0x1E:
+            if value:
+                result['icon_id'] = value[0]
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif base == 0x35:
+            if value:
+                result['bearer'] = f'0x{value[0]:02X}'
+                if len(value) > 1:
+                    result['bearer_raw'] = value.hex().upper()
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif base == 0x39:
+            if len(value) >= 2:
+                result['buffer_size'] = int.from_bytes(value[:2], 'big')
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif base == 0x47:
+            apn = _decode_bip_apn(value)
+            if apn is not None:
+                result['apn'] = apn
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif base == 0x3C:
+            transport = _decode_bip_transport(value)
+            if transport is not None:
+                result['transport'] = transport
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif base == 0x3E:
+            addr = _decode_bip_other_address(value)
+            if addr is not None:
+                result['other_address'] = addr
+            else:
+                raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+        elif base == 0x36:
+            result['channel_data'] = value.hex().upper()
+        else:
+            raw_tlv.append({'tag': f'{base:02X}', 'value': value.hex().upper()})
+    if text_strings:
+        result['text_strings'] = text_strings
+    if raw_tlv:
+        result['raw_tlv'] = raw_tlv
+    return result
+
+
+def _decode_gp_security(value):
+    """Decode GP '85' Security parameters (GP v2.2-B §4.7, Tables 4-5..4-10
+    pp. 17-19).
+
+    Value: Length of PSK Identity (1) + PSK Identity (n, RFC 4279 string,
+    at least 32 bytes supported) + Length of Key version/Key identifier (1,
+    value 2) + Key version (1) + Key identifier (1), e.g.
+    85 18 14 <20-byte identity> 02 40 01.
+    """
+    if len(value) < 2:
+        return {'raw': value.hex().upper()}
+    id_len = value[0]
+    pos = 1
+    if pos + id_len > len(value):
+        return {'raw': value.hex().upper()}
+    ident = value[pos:pos + id_len]
+    pos += id_len
+    if pos >= len(value):
+        return {'raw': value.hex().upper()}
+    kv_len = value[pos]
+    pos += 1
+    if kv_len != 2 or pos + kv_len != len(value):
+        return {'raw': value.hex().upper()}
+    kv = value[pos:pos + kv_len]
+    return {
+        'psk_identity': _gp_text(ident),
+        'psk_identity_hex': ident.hex().upper(),
+        'key_version': kv[0:1].hex().upper(),
+        'key_id': kv[1:2].hex().upper(),
+    }
+
+
+def _decode_gp_retry(value):
+    """Decode GP '86' Retry policy (GP v2.2-B §4.7, Tables 4-5..4-10
+    pp. 17-19).
+
+    2-byte retry counter; conditional 5-byte retry waiting delay = TS 102 223
+    §8.38 pp. 174-175 Timer value TLV 25 03 hh mm ss (semi-octet BCD, same as
+    TP-SCTS); optional retry report failure tail (GP defines no internal
+    format — raw hex kept, printable text added only when every byte is
+    printable).
+    """
+    if len(value) < 2:
+        return {'raw': value.hex().upper()}
+    result = {'counter': int.from_bytes(value[:2], 'big')}
+    rest = value[2:]
+    if len(rest) >= 5 and (rest[0] & 0x7F) == 0x25 and rest[1] == 0x03:
+        tv = _decode_timer_value(rest[2:5])
+        if tv:
+            result['delay'] = tv
+        rest = rest[5:]
+    if rest:
+        result['failure_raw'] = rest.hex().upper()
+        if all(0x20 <= b <= 0x7E for b in rest):
+            result['failure_text'] = rest.decode('ascii')
+    return result
+
+
+def _decode_gp_http(value, raw_tlv):
+    """Decode GP '89' HTTP POST parameters (GP v2.2-B §4.7, Tables 4-5..4-10
+    pp. 17-19).
+
+    Literal one-byte GP tags: '8A' host, '8B' agent ID (X-Admin-From),
+    '8C' URI (no CR-bit semantics).  Values are strings with no prescribed
+    encoding, shown as ASCII when printable else hex.  Unknown exact-tag
+    TLVs go to the shared raw_tlv list.
+    """
+    tlvs, _partial, error = _scan_tlv(value) if value else ([], None, None)
+    if error is not None:
+        return {'raw': value.hex().upper()}
+    out = {}
+    for tag, _length, v in tlvs:
+        if tag == 0x8A:
+            out['host'] = _gp_text(v)
+        elif tag == 0x8B:
+            out['agent'] = _gp_text(v)
+        elif tag == 0x8C:
+            out['uri'] = _gp_text(v)
+        else:
+            raw_tlv.append({'tag': f'{tag:02X}', 'value': v.hex().upper()})
+    return out
+
+
+def _decode_admin_trigger(data):
+    """Decode a GP RAM-over-HTTP administration trigger (GP v2.2-B §4.7).
+
+    Strict tree per Table 4-3 p. 17 / §4.7.1 p. 17: top-level literal tag
+    '81' → literal '83' Security Domain parameters → optional literal '84'
+    connection, '85' security, '86' retry policy, '89' HTTP POST.  These are
+    literal one-byte GP tags (no CR-bit semantics/unknown-critical flags).
+    Trailing top-level TLVs and unknown TLVs keep their exact tags in
+    raw_tlv.  Returns None when '81' or '83' is absent or no recognised
+    sub-object is present.
+    """
+    tlvs, partial, error = _scan_tlv(data) if data else ([], None, None)
+    if not tlvs or tlvs[0][0] != 0x81:
+        return None
+    body = tlvs[0][2]
+    inner, inner_partial, _inner_err = _scan_tlv(body) if body else ([], None, None)
+    if not inner:
+        return None
+    connection = None
+    security = None
+    retry = None
+    http = None
+    raw_tlv = []
+    for tag, _length, value in tlvs[1:]:
+        raw_tlv.append({'tag': f'{tag:02X}', 'value': value.hex().upper()})
+    if partial is not None:
+        raw_tlv.append({'tag': f'{partial[0]:02X}',
+                        'value': partial[2].hex().upper()})
+    if inner_partial is not None:
+        raw_tlv.append({'tag': f'{inner_partial[0]:02X}',
+                        'value': inner_partial[2].hex().upper()})
+    recognized = False
+    for tag, _length, value in inner:
+        if tag != 0x83:
+            raw_tlv.append({'tag': f'{tag:02X}', 'value': value.hex().upper()})
+            continue
+        sub_tlvs, sub_partial, _sub_err = _scan_tlv(value) if value else ([], None, None)
+        for st, _sl, sv in sub_tlvs:
+            if st == 0x84:
+                connection = _decode_open_channel_objects(sv)
+                recognized = True
+            elif st == 0x85:
+                security = _decode_gp_security(sv)
+                recognized = True
+            elif st == 0x86:
+                retry = _decode_gp_retry(sv)
+                recognized = True
+            elif st == 0x89:
+                http = _decode_gp_http(sv, raw_tlv)
+                recognized = True
+            else:
+                raw_tlv.append({'tag': f'{st:02X}', 'value': sv.hex().upper()})
+        if sub_partial is not None:
+            ptag, _declared, pavail = sub_partial
+            raw_field = {'raw': pavail.hex().upper()}
+            if ptag == 0x84:
+                connection = raw_field
+                recognized = True
+            elif ptag == 0x85:
+                security = raw_field
+                recognized = True
+            elif ptag == 0x86:
+                retry = raw_field
+                recognized = True
+            elif ptag == 0x89:
+                http = raw_field
+                recognized = True
+            else:
+                raw_tlv.append({'tag': f'{ptag:02X}',
+                                'value': pavail.hex().upper()})
+    if not recognized:
+        return None
+    result = {'kind': 'admin_trigger'}
+    if connection is not None:
+        result['connection'] = connection
+    if security is not None:
+        result['security'] = security
+    if retry is not None:
+        result['retry'] = retry
+    if http is not None:
+        result['http'] = http
+    if raw_tlv:
+        result['raw_tlv'] = raw_tlv
+    return result
+
+
+def _decode_push_apdu(apdu):
+    """Decode a PUSH command APDU (TS 102 226 V18.5.0 §5.2.1.0 p. 12-13,
+    §9.2.0-9.2.4 pp. 37-39).
+
+    PUSH APDU: CLA 80, INS EC, P1 01, P2 01 BIP channel opening / 02
+    CAT_TP link establishment / 03 TCP connection / 04 Identification
+    Packet, Lc + data objects decoded by _decode_open_channel_objects.
+    """
+    if len(apdu) < 5:
+        return None
+    if apdu[0] != 0x80 or apdu[1] != 0xEC or apdu[2] != 0x01:
+        return None
+    p2 = apdu[3]
+    if p2 not in _PUSH_P2_NAMES:
+        return None
+    lc = apdu[4]
+    if len(apdu) < 5 + lc:
+        return None
+    data = apdu[5:5 + lc]
+    return {
+        'kind': 'push',
+        'p2': p2,
+        'p2_name': _PUSH_P2_NAMES[p2],
+        'objects': _decode_open_channel_objects(data),
+        'raw': apdu.hex().upper(),
+    }
+
+
+def _decode_push_template(data):
+    """Unwrap a Command Scripting template and decode a PUSH C-APDU.
+
+    TS 102 226 V18.5.0 §5.2.1.0 p. 12-13 and TS 101 220 V18.3.0 Tables 7.18 /
+    7.19 p. 18: expanded format = 'AA' definite or 'AE 80' ... '00 00'
+    indefinite template containing the C-APDU TLV tag '22'; "When used in
+    this template, the CR flag for this tag shall be set to 0" (so 'A2' is
+    reserved for GSMA RSP and is not accepted here).
+    """
+    if not data:
+        return None
+    if data[0] == 0xAA:
+        tlvs, _partial, error = _scan_tlv(data)
+        if error is not None or not tlvs or tlvs[0][0] != 0xAA:
+            return None
+        content = tlvs[0][2]
+    elif data[0] == 0xAE and len(data) >= 2 and data[1] == 0x80:
+        content = data[2:]
+        if content.endswith(b'\x00\x00'):
+            content = content[:-2]
+    else:
+        return None
+    for tag, _length, value in parse_tlv(content):
+        if tag != 0x22:
+            continue
+        if len(value) >= 3 and value[:3] == b'\x80\xEC\x01':
+            push = _decode_push_apdu(value)
+            if push is not None:
+                push['framing'] = 'expanded'
+                return push
+    return None
+
+
+def decode_scp80_command_data(data):
+    """Recognize and decode plaintext SCP80 secured command data.
+
+    *data* is the secured-data byte string (TS 102 225 Command Packet
+    secured data).  Returns a dict for:
+      - a GP RAM-over-HTTP administration trigger ('81' tree, GP v2.2-B
+        §4.7 pp. 16-19) → {'kind': 'admin_trigger', ...};
+      - a PUSH command APDU (compact '80 EC 01 P2 ...' or expanded inside
+        an 'AA'/'AE 80' Command Scripting template with C-APDU tag '22',
+        TS 102 226 V18.5.0 §5.2.1.0 / §9.2 and TS 101 220 V18.3.0
+        Tables 7.18/7.19 p. 18) → {'kind': 'push', ...,
+        'framing': 'compact'|'expanded'}.
+    Returns None for any other payload.
+    """
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        return None
+    data = bytes(data)
+    if data[0] == 0x81:
+        trigger = _decode_admin_trigger(data)
+        if trigger is not None:
+            return trigger
+    if len(data) >= 3 and data[:3] == b'\x80\xEC\x01':
+        push = _decode_push_apdu(data)
+        if push is not None:
+            push['framing'] = 'compact'
+            return push
+    if data[0] in (0xAA, 0xAE):
+        return _decode_push_template(data)
+    return None
 
 
 def _proactive_inner(body):
@@ -4649,8 +5835,12 @@ def _file_summary(f):
     if f.get('tpdu'):
         t = f['tpdu']
         s = t.get('mti', '')
-        if t.get('text'):
-            s += f" \u00ab{t['text']}\u00bb"
+        reassembled = t.get('reassembled') or {}
+        text = reassembled.get('text') or t.get('text')
+        if text:
+            s += f" \u00ab{text}\u00bb"
+        elif reassembled.get('complete'):
+            s += ' (reassembled)'
         return f"SMS {s}".strip()
     if f.get('direction'):
         return f"SMS {f['direction']} — {f['status']}"
@@ -4707,7 +5897,11 @@ def _fcp_summary(response_for, fd, response):
             label += f", {response['free_directory_memory']} B free"
         return label
     ft = fd.get('file_type') or ''
-    label = f"response for {response_for}, {ft}"
+    label = f"response for {response_for}"
+    if ft:
+        label += f", {ft}"
+    elif fd.get('descriptor_byte'):
+        label += f", descriptor 0x{fd['descriptor_byte']}"
     if ft == 'DF or ADF':
         name = response.get('file_id_name')
         if name:
@@ -4883,8 +6077,12 @@ def _build_summary(result):
                 s += f" from {tpdu['oa']}"
             if tpdu.get('da'):
                 s += f" to {tpdu['da']}"
-            if tpdu.get('text'):
-                s += f" \u00ab{tpdu['text']}\u00bb"
+            reassembled = tpdu.get('reassembled') or {}
+            text = reassembled.get('text') or tpdu.get('text')
+            if text:
+                s += f" \u00ab{text}\u00bb"
+            elif reassembled.get('complete'):
+                s += ' (reassembled)'
             parts.append(s)
 
         supply = cmd.get('power_supply')

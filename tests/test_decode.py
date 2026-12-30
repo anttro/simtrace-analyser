@@ -348,6 +348,18 @@ class TestFcpResponse(unittest.TestCase):
         r = decode_message(self.GET_RESPONSE, prev={'ins': 0xA4, 'ins_name': 'SELECT', 'sw1': '61'})
         self.assertEqual(r['summary'], 'response for SELECT, DF or ADF (MF)')
 
+    def test_fcp_summary_blank_descriptor(self):
+        # Blank file-type row (descriptor 0x30): no file_type, so the
+        # summary names the descriptor instead of ending in ", ".
+        gr = (bytes.fromhex('00c0000005') + bytes.fromhex('6203820130')
+              + bytes.fromhex('9000'))
+        r = decode_message(gr, prev={'ins': 0xA4, 'ins_name': 'SELECT',
+                                     'sw1': '61'})
+        self.assertEqual(r['response']['file_descriptor'],
+                         {'descriptor_byte': '30',
+                          'shareable': 'not shareable'})
+        self.assertEqual(r['summary'], 'response for SELECT, descriptor 0x30')
+
 
 class TestAuthResponse(unittest.TestCase):
     def test_3g_success(self):
@@ -439,8 +451,9 @@ class TestTrAdditionalInfo(unittest.TestCase):
                          {'label': 'Battery', 'value': 'full'})
 
     def test_pli_access_tech(self):
+        # TS 102 223 V18.3.0 §8.61 pp. 182-183: 03 = UTRAN, 08 = E-UTRAN.
         from simtrace_analyser.decode import _decode_local_info, PLI_ACCESS_TECH
-        self.assertEqual(_decode_local_info(PLI_ACCESS_TECH, bytes([0x03, 0x07])),
+        self.assertEqual(_decode_local_info(PLI_ACCESS_TECH, bytes([0x03, 0x08])),
                          {'label': 'Access technology', 'value': 'UTRAN, E-UTRAN'})
 
 
@@ -751,6 +764,639 @@ class TestSmTpdu(unittest.TestCase):
         r = _decode_sm_tpdu(tpdu)
         self.assertNotIn('text', r)
         self.assertEqual(r['payload'], '0001FFFE')
+
+
+class TestSmsStatusReportAndCommand(unittest.TestCase):
+    """TS 23.040 V19.0.0 §9.2.2.3 pp. 59-61 (SMS-STATUS-REPORT), §9.2.2.4
+    pp. 61-62 (SMS-COMMAND), §9.2.3.27 p. 109 (TP-PI), §9.2.3.15 pp. 68-69
+    (TP-ST), §9.2.3.19 p. 70 (TP-CT), §9.2.3.24.5/6 pp. 80-81 (UDH 06/07)."""
+
+    def _bcd(self, number):
+        d = [int(c) for c in number]
+        out = bytearray()
+        for i in range(0, len(d), 2):
+            lo = d[i]
+            hi = d[i + 1] if i + 1 < len(d) else 0xF
+            out.append((hi << 4) | lo)
+        return bytes(out)
+
+    def _status_tpdu(self, first, tail=b''):
+        ra = b'\x91' + self._bcd('79031234567')
+        scts = bytes.fromhex('62802141030021')
+        dt = bytes.fromhex('52502141030021')
+        return (bytes([first, 0x42, 11]) + ra + scts + dt +
+                bytes([33]) + tail)  # TP-ST = 33 SME busy
+
+    def test_status_report_fields(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        # 0x2E = MTI 2 + TP-MMS(bit2) + TP-LP(bit3) + TP-SRQ(bit5).
+        r = _decode_sm_tpdu(self._status_tpdu(0x2E))
+        self.assertEqual(r['mti'], 'SMS-STATUS-REPORT')
+        self.assertTrue(r['mm'])
+        self.assertTrue(r['lp'])
+        self.assertTrue(r['srq'])
+        self.assertEqual(r['mr'], 0x42)
+        self.assertEqual(r['ra'], '+79031234567')
+        self.assertEqual(r['scts'], '2026-08-12 14:30:00 (UTC+03:00)')
+        self.assertEqual(r['dt'], '2025-05-12 14:30:00 (UTC+03:00)')
+        self.assertEqual(r['status_code'], 33)
+        self.assertEqual(r['status_name'], 'SME busy')
+        self.assertNotIn('pi', r)
+        self.assertNotIn('dcs', r)
+
+    def test_status_report_flag_bits_clear(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        r = _decode_sm_tpdu(self._status_tpdu(0x02))
+        self.assertFalse(r['mm'])
+        self.assertFalse(r['lp'])
+        self.assertFalse(r['srq'])
+
+    def test_status_report_pi_only_udl_defaults_dcs(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        # TP-PI bit2 = TP-UDL present, DCS absent -> DCS defaults to 0x00.
+        tail = bytes([0x04, 0x05]) + bytes.fromhex('E8329BFD06')
+        r = _decode_sm_tpdu(self._status_tpdu(0x02, tail))
+        self.assertEqual(r['pi'], '04')
+        self.assertEqual(r['dcs'], 0)
+        self.assertEqual(r['encoding'], 'GSM 7-bit')
+        self.assertEqual(r['text'], 'hello')
+        self.assertNotIn('pid', r)
+
+    def test_status_report_pi_pid_dcs_udl(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        tail = bytes([0x07, 0x00, 0x04, 0x02]) + b'Hi'
+        r = _decode_sm_tpdu(self._status_tpdu(0x02, tail))
+        self.assertEqual(r['pi'], '07')
+        self.assertEqual(r['pid'], 0)
+        self.assertEqual(r['pid_name'], 'SME-to-SME (implicit)')
+        self.assertEqual(r['dcs'], 4)
+        self.assertEqual(r['encoding'], '8-bit data')
+        self.assertEqual(r['dcs_info']['encoding'], '8-bit data')
+        self.assertEqual(r['text'], 'Hi')
+        self.assertEqual(r['payload'], '4869')
+
+    def test_status_report_pi_zero_has_no_optional_data(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        r = _decode_sm_tpdu(self._status_tpdu(0x02, bytes([0x00])))
+        self.assertEqual(r['pi'], '00')
+        self.assertNotIn('pid', r)
+        self.assertNotIn('dcs', r)
+        self.assertNotIn('text', r)
+
+    def test_status_report_pi_extension_bit(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        # Bit7 set: a second TP-PI octet follows (its bit2 marks TP-UDL).
+        tail = bytes([0x80, 0x04, 0x05]) + bytes.fromhex('E8329BFD06')
+        r = _decode_sm_tpdu(self._status_tpdu(0x02, tail))
+        self.assertEqual(r['pi'], '80 04')
+        self.assertEqual(r['dcs'], 0)
+        self.assertEqual(r['text'], 'hello')
+
+    def test_status_report_udhi_ud_with_udh(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        # First octet with TP-UDHI (bit6) + MTI 2.
+        udh = bytes.fromhex('050003010201')
+        tail = bytes([0x07, 0x00, 0x04, len(udh) + 2]) + udh + b'Hi'
+        r = _decode_sm_tpdu(self._status_tpdu(0x42, tail))
+        self.assertTrue(r['udhi'])
+        self.assertEqual(r['udh'][0]['data'], {'reference': 1, 'max': 2, 'seq': 1})
+        self.assertEqual(r['concat'], {'reference': 1, 'max': 2, 'seq': 1,
+                                       'kind': '8-bit'})
+        self.assertEqual(r['text'], 'Hi')
+
+    def test_status_report_status_names(self):
+        from simtrace_analyser.decode import _decode_status_report_status
+        expected = {
+            0: 'received by SME',
+            1: 'forwarded by SC to SME, unable to confirm delivery',
+            2: 'replaced by SC',
+            32: 'Congestion', 33: 'SME busy', 34: 'No response from SME',
+            35: 'Service rejected', 36: 'Quality of service not available',
+            37: 'Error in SME',
+            64: 'Remote procedure error', 65: 'Incompatible destination',
+            66: 'Connection rejected by SME', 67: 'Not obtainable',
+            68: 'Quality of service not available', 69: 'No interworking available',
+            70: 'SM Validity Period Expired', 71: 'SM Deleted by originating SME',
+            72: 'SM Deleted by SC Administration', 73: 'SM does not exist',
+            96: 'Congestion', 97: 'SME busy', 98: 'No response from SME',
+            99: 'Service rejected', 100: 'Quality of service not available',
+            101: 'Error in SME',
+        }
+        for code, name in expected.items():
+            self.assertEqual(_decode_status_report_status(code), name, code)
+        for code in (3, 15, 38, 47, 74, 79, 102, 111, 128, 255):
+            self.assertEqual(_decode_status_report_status(code), 'reserved', code)
+        for code in (16, 31, 48, 63, 80, 95, 112, 127):
+            self.assertEqual(_decode_status_report_status(code), 'SC-specific', code)
+
+    def test_command_ct_names(self):
+        from simtrace_analyser.decode import _decode_command_type
+        self.assertEqual(_decode_command_type(0),
+                         'Enquiry relating to previously submitted short message')
+        self.assertEqual(_decode_command_type(1), 'Cancel Status Report Request')
+        self.assertEqual(_decode_command_type(2),
+                         'Delete previously submitted Short Message')
+        self.assertEqual(_decode_command_type(3), 'Enable Status Report Request')
+        self.assertEqual(_decode_command_type(4), 'reserved')
+        self.assertEqual(_decode_command_type(31), 'reserved')
+        self.assertEqual(_decode_command_type(0x20), 'unknown')
+        self.assertEqual(_decode_command_type(0xDF), 'unknown')
+        self.assertEqual(_decode_command_type(0xE0), 'SC-specific')
+        self.assertEqual(_decode_command_type(0xFF), 'SC-specific')
+
+    def test_command_fields_and_zero_address_length(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        cd = bytes.fromhex('050003110201AABB')
+        tpdu = (bytes([0x63, 0x07, 0x00, 0x00, 0x05, 0x00, 0x00, len(cd)]) + cd)
+        r = _decode_sm_tpdu(tpdu)
+        self.assertEqual(r['mti'], 'SMS-COMMAND')
+        self.assertTrue(r['udhi'])
+        self.assertTrue(r['srr'])
+        self.assertEqual(r['mr'], 7)
+        self.assertEqual(r['pid'], 0)
+        self.assertEqual(r['pid_name'], 'SME-to-SME (implicit)')
+        self.assertEqual(r['ct'], 0)
+        self.assertEqual(r['ct_name'],
+                         'Enquiry relating to previously submitted short message')
+        self.assertEqual(r['mn'], 5)
+        # Address length 0 still carries its TON/NPI octet (note 4), so the
+        # following byte is TP-CDL = 8.
+        self.assertEqual(r['da'], '')
+        self.assertEqual(r['cdl'], 8)
+        self.assertEqual(r['cd'], '050003110201AABB')
+        self.assertEqual(r['udhl'], 5)
+        self.assertEqual(r['udh'][0]['data'],
+                         {'reference': 0x11, 'max': 2, 'seq': 1})
+        self.assertEqual(r['concat'], {'reference': 0x11, 'max': 2, 'seq': 1,
+                                       'kind': '8-bit'})
+
+    def test_command_without_udh_keeps_cd(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        cd = bytes.fromhex('A1B2')
+        # 0x03 = MTI 3, TP-UDHI clear, TP-SRR clear.
+        tpdu = (bytes([0x03, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00, len(cd)]) + cd)
+        r = _decode_sm_tpdu(tpdu)
+        self.assertFalse(r['srr'])
+        self.assertFalse(r['udhi'])
+        self.assertEqual(r['ct'], 1)
+        self.assertEqual(r['ct_name'], 'Cancel Status Report Request')
+        self.assertEqual(r['cd'], 'A1B2')
+        self.assertNotIn('udh', r)
+
+    def test_udh_06_smsc_control_parameters(self):
+        from simtrace_analyser.decode import _decode_udh
+        el = _decode_udh(bytes.fromhex('0601C1'))
+        d = el[0]['data']
+        self.assertEqual(d['raw'], 'C1')
+        self.assertTrue(d['selective_status_report'])
+        self.assertFalse(d['permanent_error_no_more_retries'])
+        self.assertFalse(d['temporary_error_no_more_retries'])
+        self.assertFalse(d['temporary_error_sc_still_retrying'])
+        self.assertTrue(d['cancel_srr_for_concatenated'])
+        self.assertTrue(d['include_original_udh_in_status_report'])
+        d2 = _decode_udh(bytes.fromhex('06010E'))[0]['data']
+        self.assertTrue(d2['permanent_error_no_more_retries'])
+        self.assertTrue(d2['temporary_error_no_more_retries'])
+        self.assertTrue(d2['temporary_error_sc_still_retrying'])
+        self.assertFalse(d2['selective_status_report'])
+
+    def test_udh_07_source_indicator(self):
+        from simtrace_analyser.decode import _decode_udh
+        for raw, expected in (('070101', 'original sender'),
+                              ('070102', 'original receiver'),
+                              ('070103', 'SMSC')):
+            d = _decode_udh(bytes.fromhex(raw))[0]['data']
+            self.assertEqual(d['source'], expected)
+            self.assertEqual(d['raw'], raw[4:6])
+        d = _decode_udh(bytes.fromhex('070104'))[0]['data']
+        self.assertIn('reserved', d['source'])
+        self.assertEqual(d['indicator'], 4)
+
+    def test_malformed_status_and_command_never_raise(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        for raw in (b'\x02', b'\x03', b'\x62', b'\x63', b'\x6312',
+                    b'\x62\x01\x03\x91\x01', b'\x63\x00\x00\x00\x00\x00\x00\xff'):
+            r = _decode_sm_tpdu(raw)
+            self.assertIsInstance(r, dict)
+
+
+class TestSmsConcatAndReassembly(unittest.TestCase):
+    """Concatenated SMS metadata (TS 23.040 §9.2.3.24.1/8) and reassembly
+    (TS 31.115 §4.3 pp. 9-10, TS 23.040 TP-UDL p. 69)."""
+
+    SEC_BODY = (bytes.fromhex('0010') + bytes.fromhex('0D') +
+                bytes.fromhex('0000') + bytes.fromhex('00') +
+                bytes.fromhex('00') + bytes.fromhex('000002') +
+                bytes.fromhex('0000000000') + bytes.fromhex('00') +
+                bytes.fromhex('AABBCCDDEEFF00112233'))
+
+    def _bcd(self, number):
+        d = [int(c) for c in number]
+        out = bytearray()
+        for i in range(0, len(d), 2):
+            lo = d[i]
+            hi = d[i + 1] if i + 1 < len(d) else 0xF
+            out.append((hi << 4) | lo)
+        return bytes(out)
+
+    def _deliver(self, pid, dcs, ud, udl=None):
+        oa = b'\x91' + self._bcd('79031234567')
+        return (b'\x40' + bytes([11]) + oa + bytes([pid, dcs]) +
+                b'\x00' * 7 + bytes([len(ud) if udl is None else udl]) + ud)
+
+    def _gsm7_udh_ud(self, udh, text):
+        from simtrace_analyser.decode import GSM7_ALPHABET
+        bits = []
+
+        def put(value, count):
+            for i in range(count):
+                bits.append((value >> i) & 1)
+
+        for byte in udh:
+            put(byte, 8)
+        put(0, (7 - (len(udh) * 8) % 7) % 7)
+        for ch in text:
+            put(GSM7_ALPHABET.index(ch), 7)
+        while len(bits) % 8:
+            bits.append(0)
+        packed = bytes(sum(bits[i + j] << j for j in range(8))
+                       for i in range(0, len(bits), 8))
+        udl = (len(udh) * 8 + 6) // 7 + len(text)
+        return udh + packed[len(udh):], udl
+
+    def _submit(self, pid, dcs, ud):
+        da = b'\x81' + self._bcd('1122')
+        return (b'\x41' + b'\x00' + bytes([4]) + da + bytes([pid, dcs]) +
+                bytes([len(ud)]) + ud)
+
+    def _concat_udh(self, ref, mx, seq, extra=b''):
+        body = bytes([0x00, 0x03, ref, mx, seq]) + extra
+        return bytes([len(body)]) + body
+
+    def test_concat_metadata_16bit(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        udh = bytes.fromhex('06080403000201')
+        tpdu = self._deliver(0x00, 0x04, udh + b'Hi')
+        r = _decode_sm_tpdu(tpdu)
+        self.assertEqual(r['concat'], {'reference': 0x0300, 'max': 2,
+                                       'seq': 1, 'kind': '16-bit'})
+        self.assertEqual(r['segment'], '4869')
+        self.assertEqual(r['text'], 'Hi')
+
+    def test_concat_metadata_8bit(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        udh = bytes.fromhex('050003A10201')
+        tpdu = self._deliver(0x00, 0x04, udh + b'Hi')
+        r = _decode_sm_tpdu(tpdu)
+        self.assertEqual(r['concat'], {'reference': 0xA1, 'max': 2,
+                                       'seq': 1, 'kind': '8-bit'})
+
+    def test_gsm7_udhi_fill_bits_text(self):
+        # TS 23.040 V19.0.0 §9.2.3.24 Figure 9.2.3.24(a) p. 73 + p. 75:
+        # UDH 6 bytes (48 bits) not septet-aligned -> 1 fill bit before the
+        # packed septets; TP-UDL 0D counts header septets incl. padding + 6.
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        ud = bytes.fromhex('050003070201906536FB0D02')
+        r = _decode_sm_tpdu(self._deliver(0x00, 0x00, ud, udl=0x0D))
+        self.assertEqual(r['text'], 'Hello ')
+        self.assertEqual(r['segment'], '906536FB0D02')
+        self.assertEqual(r['concat'], {'reference': 7, 'max': 2, 'seq': 1,
+                                       'kind': '8-bit'})
+
+    def test_invalid_concat_ie_ignored(self):
+        # TS 23.040 V19.0.0 §9.2.3.24.1 p. 77 / §9.2.3.24.8 p. 82:
+        # max=0, seq=0 or seq>max -> ignore the whole IE.
+        from simtrace_analyser.decode import _decode_udh, _extract_concat
+        for raw in ('0003070001',       # max = 0
+                    '0003070200',       # seq = 0
+                    '0003070203',       # seq > max
+                    '080400010001'):    # 16-bit max = 0
+            self.assertIsNone(_extract_concat(_decode_udh(bytes.fromhex(raw))), raw)
+        # Invalid IE skipped; a later valid concat IE is still used.
+        udh = _decode_udh(bytes.fromhex('0003070001' '0003080201'))
+        self.assertEqual(_extract_concat(udh), {
+            'reference': 8, 'max': 2, 'seq': 1, 'kind': '8-bit'})
+        # Reference outside the IE's width is ignored too.
+        out_of_range = _decode_udh(bytes.fromhex('0003070201'))
+        out_of_range[0]['data']['reference'] = 256
+        self.assertIsNone(_extract_concat(out_of_range))
+
+    def test_invalid_concat_ie_does_not_hide_secured_packet(self):
+        # Invalid concat IE in a secured SMS must not mark it as a fragment:
+        # it decodes normally as `secured` (no `secured_hint`).
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        udh = bytes.fromhex('0700030900017000')  # max=0 + CPI
+        r = _decode_sm_tpdu(self._deliver(0x7F, 0x04, udh + self.SEC_BODY))
+        self.assertNotIn('concat', r)
+        self.assertNotIn('secured_hint', r)
+        self.assertIn('secured', r)
+        self.assertEqual(r['secured']['cpl'], 16)
+
+    def test_secured_fragment_not_parsed_as_packet(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        chunk = self.SEC_BODY[:9]
+        udh = self._concat_udh(9, 3, 1, b'\x70\x00')
+        r = _decode_sm_tpdu(self._deliver(0x7F, 0x04, udh + chunk))
+        self.assertNotIn('secured', r)
+        self.assertEqual(r['secured_hint'], 'command')
+        self.assertEqual(r['payload'], chunk.hex().upper())
+        self.assertEqual(r['concat'], {'reference': 9, 'max': 3, 'seq': 1,
+                                       'kind': '8-bit'})
+
+    def test_secured_command_reassembly_three_parts(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu, update_sms_reassembly
+        chunks = [self.SEC_BODY[:9], self.SEC_BODY[9:18], self.SEC_BODY[18:]]
+        parts = []
+        for idx, chunk in enumerate(chunks, start=1):
+            extra = b'\x70\x00' if idx == 1 else b''
+            udh = self._concat_udh(9, 3, idx, extra)
+            parts.append(_decode_sm_tpdu(self._deliver(0x7F, 0x04, udh + chunk)))
+        state = {}
+        self.assertFalse(update_sms_reassembly({'cmd': {'tpdu': parts[0]}}, state))
+        self.assertFalse(update_sms_reassembly({'cmd': {'tpdu': parts[1]}}, state))
+        for p in parts[:2]:
+            self.assertNotIn('secured', p)
+            self.assertEqual(p['secured_hint'], 'command')
+        self.assertTrue(update_sms_reassembly({'cmd': {'tpdu': parts[2]}}, state))
+        t = parts[2]
+        self.assertEqual(t['reassembled'], {
+            'reference': 9, 'max': 3, 'parts': 3, 'complete': True,
+            'payload': self.SEC_BODY.hex().upper()})
+        self.assertEqual(t['secured']['cpl'], 16)
+        self.assertEqual(t['secured']['chl'], 13)
+        self.assertEqual(t['secured']['tar'], '000002')
+        self.assertEqual(t['secured']['data'], 'AABBCCDDEEFF00112233')
+        self.assertEqual(state, {})
+
+    def test_secured_response_reassembly(self):
+        from simtrace_analyser.decode import (_decode_sm_tpdu, _decode_response_packet,
+                                               update_sms_reassembly)
+        body = bytes.fromhex('00100A00000000000000500000AB12')
+        chunks = [body[:7], body[7:]]
+        p1_udh = self._concat_udh(21, 2, 1, b'\x71\x00')
+        p2_udh = self._concat_udh(21, 2, 2)
+        p1 = _decode_sm_tpdu(self._submit(0x00, 0x04, p1_udh + chunks[0]))
+        p2 = _decode_sm_tpdu(self._submit(0x00, 0x04, p2_udh + chunks[1]))
+        self.assertEqual(p1['secured_hint'], 'response')
+        self.assertNotIn('response_packet', p1)
+        state = {}
+        self.assertFalse(update_sms_reassembly({'file': {'tpdu': p1}}, state))
+        self.assertTrue(update_sms_reassembly({'file': {'tpdu': p2}}, state))
+        self.assertEqual(p2['reassembled']['reference'], 21)
+        self.assertEqual(p2['reassembled']['max'], 2)
+        self.assertEqual(p2['response_packet'], _decode_response_packet(body))
+        self.assertEqual(p2['response_packet']['status']['name'], 'PoR OK')
+        self.assertEqual(state, {})
+
+    def test_text_reassembly_and_duplicate_seq_replaces(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu, update_sms_reassembly
+
+        def part(text, seq):
+            udh = self._concat_udh(7, 2, seq)
+            return _decode_sm_tpdu(self._deliver(0x00, 0x04, udh + text.encode()))
+
+        state = {}
+        p1 = part('old', 1)
+        self.assertFalse(update_sms_reassembly({'cmd': {'tpdu': p1}}, state))
+        p1b = part('Hello ', 1)  # repeated seq replaces the stored part
+        self.assertFalse(update_sms_reassembly({'cmd': {'tpdu': p1b}}, state))
+        p2 = part('world', 2)
+        self.assertTrue(update_sms_reassembly({'cmd': {'tpdu': p2}}, state))
+        self.assertEqual(p2['reassembled']['text'], 'Hello world')
+        self.assertNotIn('payload', p2['reassembled'])
+        self.assertTrue(p2['reassembled']['complete'])
+        self.assertEqual(state, {})
+
+    def test_peer_address_separates_groups(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu, update_sms_reassembly
+        # Same reference/max/seq from a different sender must not complete.
+        udh = self._concat_udh(5, 2, 1)
+        p1 = _decode_sm_tpdu(self._deliver(0x00, 0x04, udh + b'A'))
+        oa = b'\x91' + self._bcd('79031234568')
+        tpdu2 = (b'\x40' + bytes([11]) + oa + b'\x00\x04' + b'\x00' * 7 +
+                 bytes([len(udh) + 1]) + udh + b'B')
+        p2 = _decode_sm_tpdu(tpdu2)
+        state = {}
+        self.assertFalse(update_sms_reassembly({'cmd': {'tpdu': p1}}, state))
+        self.assertFalse(update_sms_reassembly({'cmd': {'tpdu': p2}}, state))
+        self.assertEqual(len(state), 2)
+
+    def test_reassembly_defensive(self):
+        from simtrace_analyser.decode import update_sms_reassembly
+        state = {}
+        self.assertFalse(update_sms_reassembly(None, state))
+        self.assertFalse(update_sms_reassembly({}, None))
+        self.assertFalse(update_sms_reassembly(
+            {'cmd': {'tpdu': {'concat': {'reference': 'x'}}}}, state))
+        self.assertFalse(update_sms_reassembly(
+            {'cmd': {'tpdu': {'concat': {'reference': 1, 'max': 0, 'seq': 1}}}},
+            state))
+
+
+class TestSmsReassemblyDatabase(unittest.TestCase):
+    """Database._decode_rows / _replay_context reassembly hook."""
+
+    SEC_BODY = TestSmsConcatAndReassembly.SEC_BODY
+
+    def _bcd(self, number):
+        return TestSmsConcatAndReassembly._bcd(self, number)
+
+    @staticmethod
+    def _ber_len(n):
+        if n < 0x80:
+            return bytes([n])
+        if n < 0x100:
+            return bytes([0x81, n])
+        return bytes([0x82, n >> 8, n & 0xFF])
+
+    def _envelope(self, tpdu):
+        inner = bytes([0x0B]) + self._ber_len(len(tpdu)) + tpdu
+        body = bytes([0xD1]) + self._ber_len(len(inner)) + inner
+        return bytes([0x80, 0xC2, 0x00, 0x00, len(body)]) + body + b'\x90\x00'
+
+    def _deliver(self, dcs, ud, pid=0x00, udl=None):
+        oa = b'\x91' + self._bcd('79031234567')
+        tpdu = (b'\x40' + bytes([11]) + oa + bytes([pid, dcs]) +
+                b'\x00' * 7 + bytes([len(ud) if udl is None else udl]) + ud)
+        return self._envelope(tpdu)
+
+    def _gsm7_udh_ud(self, udh, text):
+        from simtrace_analyser.decode import GSM7_ALPHABET
+        bits = []
+
+        def put(value, count):
+            for i in range(count):
+                bits.append((value >> i) & 1)
+
+        for byte in udh:
+            put(byte, 8)
+        put(0, (7 - (len(udh) * 8) % 7) % 7)
+        for ch in text:
+            put(GSM7_ALPHABET.index(ch), 7)
+        while len(bits) % 8:
+            bits.append(0)
+        packed = bytes(sum(bits[i + j] << j for j in range(8))
+                       for i in range(0, len(bits), 8))
+        udl = (len(udh) * 8 + 6) // 7 + len(text)
+        return udh + packed[len(udh):], udl
+
+    def _concat_udh(self, ref, mx, seq, extra=b''):
+        body = bytes([0x00, 0x03, ref, mx, seq]) + extra
+        return bytes([len(body)]) + body
+
+    def test_db_reassembles_secured_three_parts(self):
+        import tempfile
+        from simtrace_analyser.database import Database
+        chunks = [self.SEC_BODY[:9], self.SEC_BODY[9:18], self.SEC_BODY[18:]]
+        with tempfile.NamedTemporaryFile(suffix='.db') as tmp:
+            db = Database(tmp.name)
+            sid = db.create_session('capture')
+            for idx, chunk in enumerate(chunks, start=1):
+                extra = b'\x70\x00' if idx == 1 else b''
+                udh = self._concat_udh(9, 3, idx, extra)
+                db.insert_message(sid, 0.1 * idx, 'tpdu',
+                                  self._deliver(0x04, udh + chunk, pid=0x7F))
+            msgs = db.get_messages(sid)
+            t0 = msgs[0]['decoded']['cmd']['tpdu']
+            t1 = msgs[1]['decoded']['cmd']['tpdu']
+            t2 = msgs[2]['decoded']['cmd']['tpdu']
+            self.assertNotIn('secured', t0)
+            self.assertNotIn('secured', t1)
+            self.assertNotIn('reassembled', t0)
+            self.assertNotIn('reassembled', t1)
+            self.assertEqual(t2['reassembled']['reference'], 9)
+            self.assertEqual(t2['reassembled']['max'], 3)
+            self.assertEqual(t2['reassembled']['parts'], 3)
+            self.assertTrue(t2['reassembled']['complete'])
+            self.assertEqual(t2['reassembled']['payload'],
+                             self.SEC_BODY.hex().upper())
+            self.assertEqual(t2['secured']['cpl'], 16)
+            self.assertEqual(t2['secured']['chl'], 13)
+            self.assertEqual(t2['secured']['tar'], '000002')
+            self.assertEqual(t2['secured']['data'], 'AABBCCDDEEFF00112233')
+            self.assertIn('(reassembled)', msgs[2]['decoded']['summary'])
+
+    def test_db_reassembles_text_and_summary(self):
+        import tempfile
+        from simtrace_analyser.database import Database
+        with tempfile.NamedTemporaryFile(suffix='.db') as tmp:
+            db = Database(tmp.name)
+            sid = db.create_session('capture')
+            for seq, text in ((1, b'Hello '), (2, b'world')):
+                udh = self._concat_udh(7, 2, seq)
+                db.insert_message(sid, 0.1 * seq, 'tpdu',
+                                  self._deliver(0x04, udh + text))
+            msgs = db.get_messages(sid)
+            self.assertNotIn('reassembled', msgs[0]['decoded']['cmd']['tpdu'])
+            t2 = msgs[1]['decoded']['cmd']['tpdu']
+            self.assertEqual(t2['reassembled']['text'], 'Hello world')
+            self.assertIn('Hello world', msgs[1]['decoded']['summary'])
+
+    def test_db_replay_context_preserves_partial_across_page(self):
+        import tempfile
+        from simtrace_analyser.database import Database
+        with tempfile.NamedTemporaryFile(suffix='.db') as tmp:
+            db = Database(tmp.name)
+            sid = db.create_session('capture')
+            for seq, text in ((1, b'Hello '), (2, b'world')):
+                udh = self._concat_udh(7, 2, seq)
+                db.insert_message(sid, 0.1 * seq, 'tpdu',
+                                  self._deliver(0x04, udh + text))
+            # Second page only: part 1 is replayed into the initial state.
+            page = db.get_messages(sid, offset=1, limit=200)
+            self.assertEqual(len(page), 1)
+            t2 = page[0]['decoded']['cmd']['tpdu']
+            self.assertEqual(t2['reassembled']['text'], 'Hello world')
+            self.assertIn('Hello world', page[0]['decoded']['summary'])
+
+    def test_db_atr_resets_pending_reassembly(self):
+        import tempfile
+        from simtrace_analyser.database import Database
+        with tempfile.NamedTemporaryFile(suffix='.db') as tmp:
+            db = Database(tmp.name)
+            sid = db.create_session('capture')
+            udh1 = self._concat_udh(7, 2, 1)
+            udh2 = self._concat_udh(7, 2, 2)
+            db.insert_message(sid, 0.1, 'tpdu', self._deliver(0x04, udh1 + b'Hello '))
+            db.insert_message(sid, 0.2, 'atr', b'\x3b\x00')
+            db.insert_message(sid, 0.3, 'tpdu', self._deliver(0x04, udh2 + b'world'))
+            msgs = db.get_messages(sid)
+            t2 = msgs[2]['decoded']['cmd']['tpdu']
+            self.assertNotIn('reassembled', t2)
+
+    def test_db_reassembles_gsm7_concat_text(self):
+        import tempfile
+        from simtrace_analyser.database import Database
+        with tempfile.NamedTemporaryFile(suffix='.db') as tmp:
+            db = Database(tmp.name)
+            sid = db.create_session('capture')
+            for seq, text in ((1, 'Hello '), (2, 'world')):
+                udh = self._concat_udh(7, 2, seq)
+                ud, udl = self._gsm7_udh_ud(udh, text)
+                db.insert_message(sid, 0.1 * seq, 'tpdu',
+                                  self._deliver(0x00, ud, udl=udl))
+            msgs = db.get_messages(sid)
+            self.assertEqual(msgs[0]['decoded']['cmd']['tpdu']['text'], 'Hello ')
+            self.assertNotIn('reassembled', msgs[0]['decoded']['cmd']['tpdu'])
+            t2 = msgs[1]['decoded']['cmd']['tpdu']
+            self.assertEqual(t2['text'], 'world')
+            self.assertEqual(t2['reassembled']['text'], 'Hello world')
+
+    def test_db_replay_matches_full_decode_across_resets(self):
+        import tempfile
+        from simtrace_analyser.database import Database
+        cases = [
+            ('rst asserted', 'rst', bytes.fromhex('010000'), 0, False),
+            ('vcc removed', 'vcc', bytes.fromhex('000000'), 0, False),
+            ('rst de-asserted', 'rst', bytes.fromhex('000100'), 0, True),
+            ('vcc applied', 'vcc', bytes.fromhex('010100'), 0, True),
+            ('non-card change', 'change', b'', 0, True),
+            ('card-level change', 'change', b'', 1, False),
+        ]
+        for label, msg_type, data, flags, survives in cases:
+            with self.subTest(label), \
+                    tempfile.NamedTemporaryFile(suffix='.db') as tmp:
+                db = Database(tmp.name)
+                sid = db.create_session('capture')
+                udh1 = self._concat_udh(7, 2, 1)
+                udh2 = self._concat_udh(7, 2, 2)
+                db.insert_message(sid, 0.1, 'tpdu',
+                                  self._deliver(0x04, udh1 + b'Hello '))
+                db.insert_message(sid, 0.2, msg_type, data, flags)
+                db.insert_message(sid, 0.3, 'tpdu',
+                                  self._deliver(0x04, udh2 + b'world'))
+                full = db.get_messages(sid)
+                paged = db.get_messages(sid, offset=2)
+                full_t = full[-1]['decoded']['cmd']['tpdu']
+                paged_t = paged[0]['decoded']['cmd']['tpdu']
+                self.assertEqual(full_t.get('reassembled'),
+                                 paged_t.get('reassembled'))
+                if survives:
+                    self.assertEqual(paged_t['reassembled']['text'],
+                                     'Hello world')
+                else:
+                    self.assertNotIn('reassembled', paged_t)
+
+    def test_db_get_message_is_context_aware(self):
+        import tempfile
+        from simtrace_analyser.database import Database
+        chunks = [self.SEC_BODY[:9], self.SEC_BODY[9:18], self.SEC_BODY[18:]]
+        with tempfile.NamedTemporaryFile(suffix='.db') as tmp:
+            db = Database(tmp.name)
+            sid = db.create_session('capture')
+            for idx, chunk in enumerate(chunks, start=1):
+                extra = b'\x70\x00' if idx == 1 else b''
+                udh = self._concat_udh(9, 3, idx, extra)
+                db.insert_message(sid, 0.1 * idx, 'tpdu',
+                                  self._deliver(0x04, udh + chunk, pid=0x7F))
+            msgs = db.get_messages(sid)
+            last_id = msgs[-1]['id']
+            single = db.get_message(last_id)
+            self.assertEqual(single['id'], last_id)
+            tpdu = single['decoded']['cmd']['tpdu']
+            self.assertEqual(tpdu['reassembled']['parts'], 3)
+            self.assertEqual(tpdu['secured']['data'], 'AABBCCDDEEFF00112233')
+            self.assertIsNone(db.get_message(10 ** 9))
 
 
 class TestBcdAddress(unittest.TestCase):
@@ -3158,6 +3804,39 @@ class TestFileDescriptor(unittest.TestCase):
         self.assertEqual(r['data_coding'], '0x02')
         self.assertEqual(r['record_length'], 48)
 
+    def test_descriptor_byte_reported(self):
+        r = self._fdb('42020030')
+        self.assertEqual(r['descriptor_byte'], '42')
+        self.assertEqual(self._fdb('80')['descriptor_byte'], '80')
+
+    def test_b8_rfu_row_not_interpreted(self):
+        # Table 11.5 p. 91: the b8=1 row is RFU for the whole byte; b7/b6/b3
+        # must not be interpreted as shareable/file-type/structure.
+        for hexstr in ('80', 'C0', '81', 'FF'):
+            r = self._fdb(hexstr)
+            self.assertEqual(r['file_type'], 'RFU')
+            self.assertNotIn('shareable', r)
+            self.assertNotIn('structure', r)
+            self.assertNotIn('record_length', r)
+            self.assertNotIn('num_records', r)
+        self.assertEqual(self._fdb('C0')['descriptor_byte'], 'C0')
+
+    def test_blank_file_type_rows_have_no_file_type(self):
+        # Table 11.5 p. 91: b6-b4 = 010/011/101/110 are blank rows (no
+        # Meaning defined) — neither file_type nor structure is emitted.
+        for hexstr in ('11', '18', '28', '30'):
+            r = self._fdb(hexstr)
+            self.assertNotIn('file_type', r)
+            self.assertNotIn('structure', r)
+            self.assertIn('shareable', r)
+            self.assertIn('descriptor_byte', r)
+
+    def test_rfu_file_type_still_rfu(self):
+        # b6-b4 = 100 is a real RFU row, not a blank row.
+        r = self._fdb('20')
+        self.assertEqual(r['file_type'], 'RFU')
+        self.assertNotIn('structure', r)
+
 
 class TestFcpTags(unittest.TestCase):
     """Audit: FCP tag registry per ISO T12 / TS 221 §11.1.1.4."""
@@ -3179,6 +3858,96 @@ class TestFcpTags(unittest.TestCase):
         from simtrace_analyser.decode import _decode_fcp
         r = _decode_fcp(bytes.fromhex('83026f7e'))
         self.assertEqual(r['sfi'], 0x1e)  # 6F7E & 0x1F = 30
+
+
+class TestFcpPartial(unittest.TestCase):
+    """FCP `objects` map and structural `error` reporting."""
+
+    def test_clean_objects_map(self):
+        from simtrace_analyser.decode import _decode_fcp
+        r = _decode_fcp(bytes.fromhex('62088202392183022F06'))
+        self.assertEqual(r['objects'], {'82': '3921', '83': '2F06'})
+        self.assertNotIn('error', r)
+
+    def test_unknown_tag_preserved_in_objects(self):
+        from simtrace_analyser.decode import _decode_fcp
+        r = _decode_fcp(bytes.fromhex('6207820278219901AB'))
+        self.assertEqual(r['objects']['99'], 'AB')
+        self.assertEqual(r['objects']['82'], '7821')
+        self.assertNotIn('error', r)
+
+    def test_first_occurrence_wins_in_objects(self):
+        from simtrace_analyser.decode import _decode_fcp
+        r = _decode_fcp(bytes.fromhex('62088002001080020020'))
+        self.assertEqual(r['objects']['80'], '0010')
+        # Decoded fields agree with the objects map (first occurrence wins).
+        self.assertEqual(r['file_size'], 16)
+
+    def test_a5_wrapper_objects_use_effective_body(self):
+        from simtrace_analyser.decode import _decode_fcp
+        r = _decode_fcp(bytes.fromhex('a50a82017883023f00800110'))
+        self.assertEqual(r['wrapper'], 'A5')
+        self.assertEqual(r['objects'], {'82': '78', '83': '3F00', '80': '10'})
+        self.assertNotIn('error', r)
+
+    def test_truncated_inner_tlv_keeps_earlier_fields_with_error(self):
+        from simtrace_analyser.decode import _decode_fcp
+        # 62 len 7: complete 82 02 78 21 then 83 03 with only 1 byte.
+        r = _decode_fcp(bytes.fromhex('62078202782183033F'))
+        self.assertEqual(r['template'], 'FCP')
+        self.assertEqual(r['file_descriptor']['file_type'], 'DF or ADF')
+        self.assertEqual(r['file_descriptor']['descriptor_byte'], '78')
+        self.assertNotIn('file_id', r)
+        self.assertEqual(r['objects'], {'82': '7821'})
+        self.assertEqual(r['error'], 'TLV 83 declares 3 bytes, only 1 available')
+
+    def test_truncated_outer_template_partial_decode_with_error(self):
+        from simtrace_analyser.decode import _decode_fcp
+        # 62 declares 9 bytes but only 8 follow; the inner objects still parse.
+        r = _decode_fcp(bytes.fromhex('62098202782183023F00'))
+        self.assertEqual(r['template'], 'FCP')
+        self.assertEqual(r['file_id'], '3F00')
+        self.assertEqual(r['file_descriptor']['file_type'], 'DF or ADF')
+        self.assertEqual(r['objects'], {'82': '7821', '83': '3F00'})
+        self.assertIn('declares 9 bytes, only 8 available', r['error'])
+
+    def test_trailing_incomplete_bytes_error(self):
+        from simtrace_analyser.decode import _decode_fcp
+        r = _decode_fcp(bytes.fromhex('620582027821FF'))
+        self.assertEqual(r['file_descriptor']['descriptor_byte'], '78')
+        self.assertEqual(r['error'], 'trailing incomplete bytes: FF')
+        self.assertNotIn('error', _decode_fcp(bytes.fromhex('620482027821')))
+
+    def test_indefinite_length_reports_error_without_raising(self):
+        from simtrace_analyser.decode import _decode_fcp
+        r = _decode_fcp(bytes.fromhex('6280027801'))
+        self.assertIn('indefinite length', r['error'])
+
+    def test_valid_existing_fcps_have_no_error(self):
+        from simtrace_analyser.decode import _decode_fcp
+        for hexstr in ('8202012183026f07800109810109',
+                       '8202412183026f7e880158',
+                       '6f0d620b82017883022fe280020010',
+                       '6f0b82017883022fe280020010',
+                       '640782017883023f00',
+                       '880138'):
+            self.assertNotIn('error', _decode_fcp(bytes.fromhex(hexstr)), hexstr)
+
+    def test_malformed_inputs_never_raise(self):
+        from simtrace_analyser.decode import _decode_fcp
+        for raw in (b'', b'\x62', b'\x62\x01', b'\x62\x81',
+                    bytes.fromhex('6281'), bytes.fromhex('62ff'),
+                    bytes.fromhex('6f0d62')):
+            r = _decode_fcp(raw)
+            self.assertIsInstance(r, dict)
+
+    def test_6f_wrapping_62_reports_fci(self):
+        from simtrace_analyser.decode import _decode_fcp
+        r = _decode_fcp(bytes.fromhex('6f0d620b82017883022fe280020010'))
+        self.assertEqual(r['template'], 'FCI')
+        self.assertEqual(r['file_id'], '2FE2')
+        self.assertEqual(r['objects']['83'], '2FE2')
+        self.assertNotIn('error', r)
 
 
 class TestNewFileDecoders(unittest.TestCase):
@@ -4537,6 +5306,237 @@ class TestGsmSelect(unittest.TestCase):
                         'file_id': '2FE2', 'file_id_name': 'EF_ICCID',
                         'structure': 'transparent', 'file_size': 10}),
             'FCP of EF_ICCID (EF, transparent, 10 B)')
+
+
+class TestEventDownloadEnriched(unittest.TestCase):
+    """Event-specific EVENT DOWNLOAD objects (TS 102 223 / TS 31.111)."""
+
+    @staticmethod
+    def _event_envelope(event_code, objects_hex):
+        objs = bytes.fromhex(objects_hex)
+        inner = bytes([0x19, 0x01, event_code]) + objs
+        body = bytes([0xD6, len(inner)]) + inner
+        apdu = bytes([0x80, 0xC2, 0x00, 0x00, len(body)]) + body + b'\x90\x00'
+        return decode_message(apdu)['cmd']
+
+    def test_data_available_channel_status_and_length(self):
+        # Corpus: push session 190, ENVELOPE EVENT DOWNLOAD Data available.
+        r = decode_message(bytes.fromhex(
+            '80C2000010D60E1901090202828138028100370158910E'))
+        cmd = r['cmd']
+        self.assertEqual(cmd['events'], ['Data available'])
+        self.assertEqual(cmd['event_codes'], [0x09])
+        self.assertEqual(cmd['device_ids'], {'src': 'Terminal', 'dst': 'UICC'})
+        self.assertEqual(cmd['channel_status'], {
+            'channel': 1, 'established': True,
+            'info': 'No further info can be given', 'info_code': 0,
+            'raw': '8100',
+        })
+        self.assertEqual(cmd['channel_data_length'], 88)
+
+    def test_channel_status_event_link_dropped(self):
+        # Corpus: push session 190, Channel status event (link dropped).
+        r = decode_message(bytes.fromhex(
+            '80C200000DD60B19010A0202828138020105910E'))
+        cmd = r['cmd']
+        self.assertEqual(cmd['events'], ['Channel status'])
+        self.assertEqual(cmd['channel_status'], {
+            'channel': 1, 'established': False,
+            'info': 'Link dropped (network failure or user cancellation)',
+            'info_code': 5, 'raw': '0105',
+        })
+
+    def test_call_disconnected_call_cause(self):
+        # TS 102 223 §8.26 p. 169 / TS 24.008 Table 10.5.123 p. 581:
+        # E0 91 -> cause value 17 'User busy'.
+        r = decode_message(bytes.fromhex(
+            '80C2000010D60E190102020282811C01801A02E0919000'))
+        cmd = r['cmd']
+        self.assertEqual(cmd['events'], ['Call disconnected'])
+        self.assertEqual(cmd['transaction_id'], 128)
+        self.assertEqual(cmd['call_cause'], {
+            'raw': 'E091', 'code': 17, 'name': 'User busy'})
+
+    def test_network_rejection_objects(self):
+        # Corpus: PLMN 52 F0 99 -> MCC 250 / MNC 99 (two-digit MNC),
+        # TAC 1D99, access technology 08 E-UTRAN, update type 09 EPS Attach.
+        r = decode_message(bytes.fromhex(
+            '80C2000019D617990112820283817D0552F0991D99BF0108F40109F5010A910B'))
+        cmd = r['cmd']
+        self.assertEqual(cmd['events'], ['Network Rejection'])
+        self.assertEqual(cmd['tracking_area'], {
+            'mcc': '250', 'mnc': '99', 'tac': '1D99'})
+        self.assertEqual(cmd['access_technology'], 'E-UTRAN')
+        self.assertEqual(cmd['update_attach_type'], 'EPS Attach')
+        self.assertEqual(cmd['rejection_cause'], '0x0A')
+        self.assertEqual(cmd['device_ids'], {'src': 'Network', 'dst': 'UICC'})
+
+    def test_network_rejection_extra_objects(self):
+        # Routing area (73), extended rejection cause (57) and extended
+        # information (72) in Network Rejection context.
+        cmd = self._event_envelope(
+            0x12,
+            '730652F099123456' '570107' '7203AABBCC')
+        self.assertEqual(cmd['routing_area'], {
+            'mcc': '250', 'mnc': '99', 'lac': '1234', 'rac': '56'})
+        self.assertEqual(cmd['extended_rejection_cause'], '0x07')
+        self.assertEqual(cmd['extended_info'], 'AABBCC')
+
+    def test_channel_data_length_ff(self):
+        # TS 102 223 §7.5.10.2 p. 130: FF means more than 255 bytes.
+        cmd = self._event_envelope(0x09, '380281003701FF')
+        self.assertEqual(cmd['channel_status']['channel'], 1)
+        self.assertEqual(cmd['channel_data_length'], 255)
+        self.assertTrue(cmd['channel_data_length_more'])
+
+    def test_data_connection_status_change(self):
+        # TS 31.111 §7.5.25.2 pp. 85-86 objects: status (9D), type (AA),
+        # (E/5G)SM cause (AE), PDU type (8B), location status (9B), APN
+        # (C7), date-time (A6), access technology (BF).  CR-set tags.
+        cmd = self._event_envelope(
+            0x1D,
+            '9D0102' 'AA0101' 'AE012E' '8B0103' '9B0100'
+            'C70B076D656761666F6E2E7275'
+            'A607628021410300FF' 'BF0108')
+        self.assertEqual(cmd['events'], ['Data Connection Status Change'])
+        self.assertEqual(cmd['data_connection_status'], 'dropped/deactivated')
+        self.assertEqual(cmd['data_connection_type'], 'PDN')
+        self.assertEqual(cmd['sm_cause'], '0x2E')
+        self.assertEqual(cmd['pdu_type'], 'IPv4v6')
+        self.assertEqual(cmd['location_status'], 'Normal service')
+        self.assertEqual(cmd['apn'], 'megafon.ru')
+        self.assertEqual(cmd['datetime'],
+                         '2026-08-12 14:30:00 (UTCunknown)')
+        self.assertEqual(cmd['access_technology'], 'E-UTRAN')
+
+    def test_slices_status_values(self):
+        for code, expected in [
+                (0x01, 'Allowed'), (0x02, 'Rejected'), (0x04, 'Served'),
+                (0x81, 'Partially Allowed'), (0x82, 'Partially Rejected'),
+                (0x00, '0x00'), (0x03, '0x03')]:
+            cmd = self._event_envelope(0x1F, 'D501%02X' % code)
+            self.assertEqual(cmd['slices_status'], expected, hex(code))
+
+    def test_slices_opaque_containers_and_partial_nssai(self):
+        cmd = self._event_envelope(
+            0x1F,
+            'D50181' 'F903010203' 'F000'
+            'F702AABB' 'D602CCDD' 'F802EEFF' 'D7021122' 'B1023344')
+        self.assertEqual(cmd['slices_status'], 'Partially Allowed')
+        self.assertEqual(cmd['partial_nssai'], '010203')
+        self.assertTrue(cmd['last_envelope'])
+        raw = {entry['tag']: entry['value'] for entry in cmd['raw_tlv']}
+        self.assertEqual(raw, {
+            '77': 'AABB', '56': 'CCDD', '78': 'EEFF',
+            '57': '1122', '31': '3344',
+        })
+
+    def test_channel_status_helper_reserved_and_channel0(self):
+        from simtrace_analyser.decode import _decode_channel_status
+        self.assertEqual(_decode_channel_status(bytes.fromhex('8106')), {
+            'channel': 1, 'established': True,
+            'info': '0x06', 'info_code': 6, 'raw': '8106'})
+        self.assertEqual(_decode_channel_status(bytes.fromhex('0101')), {
+            'channel': 1, 'established': False,
+            'info': 'Not used', 'info_code': 1, 'raw': '0101'})
+        self.assertEqual(_decode_channel_status(bytes.fromhex('0000')), {
+            'channel': 0, 'established': False,
+            'info': 'No further info can be given', 'info_code': 0,
+            'raw': '0000'})
+        self.assertIsNone(_decode_channel_status(b'\x81'))
+
+    def test_call_cause_helper(self):
+        from simtrace_analyser.decode import _decode_call_cause
+        self.assertEqual(_decode_call_cause(bytes.fromhex('E091')), {
+            'raw': 'E091', 'code': 17, 'name': 'User busy'})
+        # Unknown cause value: raw + numeric code, no fabricated name.
+        self.assertEqual(_decode_call_cause(bytes.fromhex('E081')), {
+            'raw': 'E081', 'code': 1})
+        # Non-final first cause octet (b8 clear) or short value: raw only.
+        self.assertEqual(_decode_call_cause(bytes.fromhex('E011')),
+                         {'raw': 'E011'})
+        self.assertEqual(_decode_call_cause(bytes.fromhex('91')),
+                         {'raw': '91'})
+
+    def test_call_cause_zero_length_radio_link_timeout(self):
+        # TS 102 223 V18.3.0 §8.26 p. 169: zero-length cause = Radio Link
+        # Timeout.
+        from simtrace_analyser.decode import _decode_call_cause
+        self.assertEqual(_decode_call_cause(b''),
+                         {'raw': '', 'name': 'Radio Link Timeout'})
+        cmd = self._event_envelope(0x02, '1A00')
+        self.assertEqual(cmd['call_cause'],
+                         {'raw': '', 'name': 'Radio Link Timeout'})
+
+    def test_tracking_and_routing_area_lengths(self):
+        from simtrace_analyser.decode import (_decode_tracking_area,
+                                              _decode_routing_area)
+        self.assertIsNone(_decode_tracking_area(bytes.fromhex('52F0991D')))
+        self.assertIsNone(_decode_tracking_area(bytes.fromhex('52F0991D990102')))
+        self.assertEqual(
+            _decode_tracking_area(bytes.fromhex('52F0991D99')),
+            {'mcc': '250', 'mnc': '99', 'tac': '1D99'})
+        self.assertEqual(
+            _decode_tracking_area(bytes.fromhex('52F0991D9901')),
+            {'mcc': '250', 'mnc': '99', 'tac': '1D9901'})
+        self.assertIsNone(_decode_routing_area(bytes.fromhex('52F0991234')))
+        self.assertIsNone(_decode_routing_area(bytes.fromhex('52F09912345601')))
+        self.assertEqual(
+            _decode_routing_area(bytes.fromhex('52F099123456')),
+            {'mcc': '250', 'mnc': '99', 'lac': '1234', 'rac': '56'})
+
+    def test_malformed_scalar_objects_stay_raw(self):
+        # One-byte scalar objects with wrong lengths stay in raw_tlv.
+        cmd = self._event_envelope(0x09, '37025800')
+        self.assertNotIn('channel_data_length', cmd)
+        self.assertIn({'tag': '37', 'value': '5800'}, cmd['raw_tlv'])
+        cmd = self._event_envelope(0x03, '1B020000')
+        self.assertNotIn('location_status', cmd)
+        self.assertIn({'tag': '1B', 'value': '0000'}, cmd['raw_tlv'])
+        cmd = self._event_envelope(
+            0x12,
+            '7D0452F0991D' '730552F0991234' 'F4020901' 'F5020A00' '57020100')
+        for key in ('tracking_area', 'routing_area', 'update_attach_type',
+                    'rejection_cause', 'extended_rejection_cause'):
+            self.assertNotIn(key, cmd)
+        raw = {e['tag'] for e in cmd['raw_tlv']}
+        self.assertEqual(raw, {'7D', '73', '74', '75', '57'})
+        cmd = self._event_envelope(0x1D, '9D020000' 'AA020000' 'AE020100'
+                                        '8B020300')
+        for key in ('data_connection_status', 'data_connection_type',
+                    'sm_cause', 'pdu_type'):
+            self.assertNotIn(key, cmd)
+        self.assertEqual({e['tag'] for e in cmd['raw_tlv']},
+                         {'1D', '2A', '2E', '0B'})
+        cmd = self._event_envelope(0x1F, 'D5020100')
+        self.assertNotIn('slices_status', cmd)
+        self.assertIn({'tag': '55', 'value': '0100'}, cmd['raw_tlv'])
+
+    def test_event_context_isolation(self):
+        # Event-specific objects in another event's context stay raw.
+        cmd = self._event_envelope(0x03, '550101' '1D0100' '8B0103')
+        self.assertNotIn('slices_status', cmd)
+        self.assertNotIn('data_connection_status', cmd)
+        self.assertNotIn('pdu_type', cmd)
+        self.assertEqual({e['tag'] for e in cmd['raw_tlv']},
+                         {'55', '1D', '0B'})
+
+    def test_access_technology_table(self):
+        # TS 102 223 V18.3.0 §8.61 pp. 182-183 pinned values.
+        from simtrace_analyser.decode import _ACCESS_TECH_NAMES, \
+            _decode_access_technology
+        expected = {
+            0x00: 'GSM', 0x01: 'TIA/EIA-553-A', 0x02: 'TIA/EIA-136-270',
+            0x03: 'UTRAN', 0x04: 'TETRA', 0x05: 'TIA-95-B',
+            0x06: 'cdma2000 1x', 0x07: 'cdma2000 HRPD', 0x08: 'E-UTRAN',
+            0x09: 'eHRPD', 0x0A: '3GPP NG-RAN',
+            0x0B: '3GPP Satellite NG-RAN', 0x0C: '3GPP Satellite E-UTRAN',
+        }
+        for code, name in expected.items():
+            self.assertEqual(_ACCESS_TECH_NAMES.get(code), name, hex(code))
+        self.assertNotIn(0x0D, _ACCESS_TECH_NAMES)
+        self.assertEqual(_decode_access_technology(bytes([0x03, 0x08])),
+                         'UTRAN, E-UTRAN')
 
 
 if __name__ == '__main__':

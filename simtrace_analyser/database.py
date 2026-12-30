@@ -171,7 +171,10 @@ class Database:
             (msg_id,)).fetchone()
         if row is None:
             return None
-        return self._row_to_message(row)
+        initial_states, clk_hz = self._replay_context(row[1], msg_id)
+        msgs = self._decode_rows([row], initial_states=initial_states,
+                                 clk_hz=clk_hz)
+        return msgs[0]
 
     def get_messages(self, session_id, offset=0, limit=200):
         rows = self._conn.execute(
@@ -228,6 +231,10 @@ class Database:
         return row[0]
 
     def search_messages(self, session_id, query):
+        """Search message hex.  Returns per-row decodes without session
+        replay/reassembly context (pre-existing behavior; arbitrary subsets);
+        the session view (`get_messages`) and `get_message` are context-aware.
+        """
         hex_q = ''.join(c for c in query if c in '0123456789abcdefABCDEF')
         if not hex_q:
             return []
@@ -238,6 +245,10 @@ class Database:
         return [self._row_to_message(r) for r in rows]
 
     def filter_messages(self, session_id, msg_type):
+        """Filter by message type.  Returns per-row decodes without session
+        replay/reassembly context (pre-existing behavior; arbitrary subsets);
+        the session view (`get_messages`) and `get_message` are context-aware.
+        """
         rows = self._conn.execute(
             'SELECT id, session_id, elapsed, type, data, flags FROM messages '
             'WHERE session_id=? AND type=? ORDER BY elapsed, id',
@@ -275,7 +286,7 @@ class Database:
     def _new_channel_state(self):
         from .decode import sfi_table
         return {'prev': None, 'sel': None, 'df': '3f00', 'df_path': ['3f00'],
-                'sfi_map': dict(sfi_table('3f00'))}
+                'sfi_map': dict(sfi_table('3f00')), 'sms_concat': {}}
 
     def _channel_state(self, states, channel):
         st = states.get(channel)
@@ -289,25 +300,49 @@ class Database:
         selection, DF, SFI map, and the last RST-reported CLK frequency.
 
         Returns ``(states, clk_hz)``."""
-        from .decode import cla_channel, decode_sniff_msg
+        from .decode import (cla_channel, decode_sniff_msg,
+                             update_sms_reassembly, _build_summary)
         rows = self._conn.execute(
-            "SELECT data, type FROM messages WHERE session_id=? AND id < ? "
+            "SELECT data, type, flags FROM messages WHERE session_id=? AND id < ? "
             "AND type IN ('tpdu','atr','change','gap','rst','vcc') "
             "ORDER BY id DESC LIMIT 500",
             (session_id, before_id)).fetchall()
         states = {}
         learned = {}          # df -> {sfi: fid} learned this session
         clk_hz = None
-        for data, typ in reversed(rows):
-            if typ in ('atr', 'change', 'gap'):
+        from simtrace2_pysniff.protocol import (
+            CHANGE_FLAG_CARD_INSERT, CHANGE_FLAG_CARD_EJECT,
+            CHANGE_FLAG_RESET_ASSERT, CHANGE_FLAG_RESET_DEASSERT,
+        )
+        card_change_flags = (CHANGE_FLAG_CARD_INSERT | CHANGE_FLAG_CARD_EJECT
+                             | CHANGE_FLAG_RESET_ASSERT
+                             | CHANGE_FLAG_RESET_DEASSERT)
+        for data, typ, flags in reversed(rows):
+            if typ == 'atr':
                 states = {}
                 # An ATR consumes the CLK rate; a replay starts fresh after it.
                 clk_hz = None
+                continue
+            if typ == 'gap':
+                # Device disconnected/reconnected: selection uncertain, but
+                # match _decode_rows and leave clk_hz alone.
+                states = {}
+                continue
+            if typ == 'change':
+                # Only card-level changes invalidate the selection.
+                if (flags or 0) & card_change_flags:
+                    states = {}
                 continue
             if typ in ('rst', 'vcc'):
                 d = decode_sniff_msg(data, typ, 0)
                 if d and d.get('clk_hz'):
                     clk_hz = d['clk_hz']
+                if typ == 'rst':
+                    if data and data[0] == 1:  # asserted
+                        states = {}
+                else:  # vcc
+                    if data and data[0] == 0:  # power removed
+                        states = {}
                 continue
             channel = cla_channel(data[0]) if data else 0
             st = self._channel_state(states, channel)
@@ -317,6 +352,9 @@ class Database:
             ctx['df_path'] = st['df_path']
             ctx['sfi_map'] = st['sfi_map']
             d = decode_sniff_msg(data, 'tpdu', 0, prev=ctx)
+            if d:
+                if update_sms_reassembly(d, st.setdefault('sms_concat', {})):
+                    d['summary'] = _build_summary(d)
             if not d or not d.get('ins_hex'):
                 continue
             (st['sel'], st['df'], st['sfi_map'],
@@ -435,7 +473,8 @@ class Database:
         return sel
 
     def _decode_rows(self, rows, initial_states=None, clk_hz=None, on_message=None):
-        from .decode import atr_rate_fields, cla_channel
+        from .decode import (atr_rate_fields, cla_channel,
+                             update_sms_reassembly, _build_summary)
         msgs = []
         states = dict(initial_states or {})
         learned = {}            # df -> {sfi: fid} learned this session
@@ -453,6 +492,9 @@ class Database:
             ctx['sfi_map'] = st['sfi_map']
             msg = self._row_to_message(row, prev=ctx, clk_hz=clk_hz)
             d = msg.get('decoded')
+            if d:
+                if update_sms_reassembly(d, st.setdefault('sms_concat', {})):
+                    d['summary'] = _build_summary(d)
             if on_message is not None:
                 # Observers (the per-file tracker) see the message with the
                 # channel state as it was *before* this message.
