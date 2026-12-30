@@ -47,7 +47,7 @@ http://127.0.0.1:8081/.
 The wheel includes the UI, so the server serves it by itself:
 
 ```sh
-pip install ./simtrace_analyser-2.9.0-py3-none-any.whl
+pip install ./simtrace_analyser-2.9.1-py3-none-any.whl
 simtrace-analyser-server --capture gsmtap
 ```
 
@@ -61,7 +61,7 @@ Every artifact is on the
 CLI can pick the latest one:
 
 ```sh
-pip install https://github.com/anttro/simtrace-analyser/releases/download/v2.9.0/simtrace_analyser-2.9.0-py3-none-any.whl
+pip install https://github.com/anttro/simtrace-analyser/releases/download/v2.9.1/simtrace_analyser-2.9.1-py3-none-any.whl
 # or:
 gh release download --pattern '*.whl'
 pip install ./simtrace_analyser-*.whl
@@ -69,7 +69,7 @@ pip install ./simtrace_analyser-*.whl
 
 ### 2. Zip (no installer)
 
-Download `simtrace-analyser-2.9.0.zip` from the release page and extract it
+Download `simtrace-analyser-2.9.1.zip` from the release page and extract it
 anywhere: it is the runtime tree (the Python packages, the web UI, the launchers
 and the docs — no tests, no git).  The archive works on any OS; then run:
 
@@ -545,10 +545,13 @@ prompt).
   additional interfaces (UICC-CLF) and eUICC device capabilities
   (SGP.22/SGP.32)
 - SMS TPDU — SMS-DELIVER/SUBMIT, **SMS-STATUS-REPORT** (TP-RA/TP-DT/TP-ST
-  and optional TP-PI fields), **SMS-COMMAND** (TP-CT/TP-MN/TP-DA/TP-CD),
-  SCTS timestamps, UDH information elements (incl. SMSC control parameters
-  and UDH source); **multi-part concatenation reassembly** across trace
-  messages for text and for SCP80 secured packets split over several SMS
+  and optional TP-PI fields), **SMS-COMMAND** (TP-CT/TP-MN/TP-DA/TP-CD;
+  TP-MTI 2 read by direction, TP-MTI 3 Reserved), corrected TP-VPF with
+  enhanced/relative/absolute formats, SCTS timestamps, UDH information
+  elements (incl. SMSC control parameters and UDH source); **multi-part
+  concatenation reassembly** across trace messages for text and for SCP80
+  secured packets split over several SMS; EF.ICI/EF.OCI call records
+  (TS 31.102 X+28/X+27 layouts)
 - SCP80 OTA secured packets — SPI bits (ciphering, PoR requirement/mode,
   RC/CC/DS, counter), KIc/KID algorithm + key set, TAR, CNTR/PCNTR;
   Response Packet (PoR) decode on GET RESPONSE; **optional client-side

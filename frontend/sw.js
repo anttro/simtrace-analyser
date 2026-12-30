@@ -1,4 +1,4 @@
-const CACHE = 'simtrace-analyser-v104';
+const CACHE = 'simtrace-analyser-v105';
 
 const PRECACHE = [
     'index.html',

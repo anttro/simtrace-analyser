@@ -47,7 +47,7 @@ http://127.0.0.1:8081/.
 Wheel содержит интерфейс внутри пакета, поэтому сервер отдаёт его сам:
 
 ```sh
-pip install ./simtrace_analyser-2.9.0-py3-none-any.whl
+pip install ./simtrace_analyser-2.9.1-py3-none-any.whl
 simtrace-analyser-server --capture gsmtap
 ```
 
@@ -61,7 +61,7 @@ Fedora), сначала создайте виртуальное окружени
 CLI — выбрать последнюю:
 
 ```sh
-pip install https://github.com/anttro/simtrace-analyser/releases/download/v2.9.0/simtrace_analyser-2.9.0-py3-none-any.whl
+pip install https://github.com/anttro/simtrace-analyser/releases/download/v2.9.1/simtrace_analyser-2.9.1-py3-none-any.whl
 # или:
 gh release download --pattern '*.whl'
 pip install ./simtrace_analyser-*.whl
@@ -69,7 +69,7 @@ pip install ./simtrace_analyser-*.whl
 
 ### 2. Zip (без установки)
 
-Скачайте `simtrace-analyser-2.9.0.zip` со страницы релиза и распакуйте в любое
+Скачайте `simtrace-analyser-2.9.1.zip` со страницы релиза и распакуйте в любое
 место: это рабочее дерево (пакеты Python, интерфейс, скрипты запуска и документация —
 без тестов и git). Архив подходит для любой ОС. Затем запустите.
 
@@ -557,10 +557,12 @@ Python 3 должен быть в `PATH` (проверьте `python --version` 
   каналы, дополнительные интерфейсы (UICC-CLF) и возможности eUICC
   (SGP.22/SGP.32)
 - SMS TPDU — SMS-DELIVER/SUBMIT, **SMS-STATUS-REPORT** (TP-RA/TP-DT/TP-ST и
-  опциональные поля TP-PI), **SMS-COMMAND** (TP-CT/TP-MN/TP-DA/TP-CD), метки
-  времени SCTS, информационные элементы UDH (включая параметры управления
-  SMSC и источник UDH); **сборка составных SMS** из нескольких сообщений
-  трассы для текста и для защищённых пакетов SCP80
+  опциональные поля TP-PI), **SMS-COMMAND** (TP-CT/TP-MN/TP-DA/TP-CD; TP-MTI 2
+  разбирается по направлению, TP-MTI 3 — Reserved), исправленный TP-VPF с
+  расширенным/относительным/абсолютным форматом, метки времени SCTS,
+  информационные элементы UDH (включая параметры управления SMSC и источник
+  UDH); **сборка составных SMS** из нескольких сообщений трассы для текста и
+  для защищённых пакетов SCP80; записи вызовов EF.ICI/EF.OCI (TS 31.102)
 - SCP80 OTA secured packets — биты SPI (шифрование, требование/режим PoR,
   RC/CC/DS, счётчик), алгоритм KIc/KID + набор ключей, TAR, CNTR/PCNTR;
   декодирование Response Packet (PoR) по GET RESPONSE; **опциональная

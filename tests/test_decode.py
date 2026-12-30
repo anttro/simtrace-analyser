@@ -108,6 +108,18 @@ class TestCatDecoding(unittest.TestCase):
         self.assertEqual(t['text'], 'Hi')
         self.assertEqual(t['scts'], '2026-08-12 14:30:00 (UTC+03:00)')
 
+    def test_envelope_sms_pp_download_status_report_mt(self):
+        # SMS-PP DOWNLOAD is SC to MS: MTI 2 decodes as SMS-STATUS-REPORT.
+        status_tpdu = bytes.fromhex('02070000') + b'\x00' * 7 + b'\x00' * 7 + b'\x00'
+        inner = bytes.fromhex('02028381') + bytes([0x0B, len(status_tpdu)]) + status_tpdu
+        body = bytes([0xD1, len(inner)]) + inner
+        apdu = bytes([0x80, 0xC2, 0x00, 0x00, len(body)]) + body + b'\x90\x00'
+        r = decode_message(apdu)
+        self.assertEqual(r['cat_command'], 'SMS-PP DOWNLOAD')
+        self.assertEqual(r['cmd']['tpdu']['mti'], 'SMS-STATUS-REPORT')
+        self.assertEqual(r['cmd']['tpdu']['mr'], 0x07)
+        self.assertNotIn('ct', r['cmd']['tpdu'])
+
     def test_envelope_mo_short_message_control(self):
         # D5 envelope: device ids + SMSC address + destination address
         # (first address TLV → smsc, second → tp_da).
@@ -704,7 +716,8 @@ class TestSmTpdu(unittest.TestCase):
     def test_submit_vp_relative(self):
         from simtrace_analyser.decode import _decode_sm_tpdu
         da = b'\x81' + self._bcd('999')
-        tpdu = b'\x09' + b'\x2A' + bytes([len(da)]) + da + b'\x00\x00' + b'\x8F' + b'\x00'
+        # 0x11 = SMS-SUBMIT + TP-VPF 10 (relative, TS 23.040 §9.2.3.3 p. 63).
+        tpdu = b'\x11' + b'\x2A' + bytes([len(da)]) + da + b'\x00\x00' + b'\x8F' + b'\x00'
         r = _decode_sm_tpdu(tpdu)
         self.assertEqual(r['mti'], 'SMS-SUBMIT')
         self.assertEqual(r['vp'], '720 min')
@@ -713,19 +726,56 @@ class TestSmTpdu(unittest.TestCase):
         from simtrace_analyser.decode import _decode_sm_tpdu
         da = b'\x81' + self._bcd('999')
         scts = bytes.fromhex('62802141030021')
-        tpdu = b'\x11' + b'\x2A' + bytes([len(da)]) + da + b'\x00\x00' + scts + b'\x00'
+        # 0x19 = SMS-SUBMIT + TP-VPF 11 (absolute).
+        tpdu = b'\x19' + b'\x2A' + bytes([len(da)]) + da + b'\x00\x00' + scts + b'\x00'
         r = _decode_sm_tpdu(tpdu)
         self.assertEqual(r['vp'], '2026-08-12 14:30:00 (UTC+03:00)')
 
     def test_submit_no_ud_encoding(self):
-        # Real capture: absolute VP with non-BCD bytes, no TP-UD.
+        # Real capture: 0x11 = SMS-SUBMIT + TP-VPF 10 (relative), so the VP
+        # is the single octet 0xA5 (23h00m), then TP-UDL 05 + 8-bit text.
         from simtrace_analyser.decode import _decode_sm_tpdu
         tpdu = bytes.fromhex('11FF038154F50004A505326C333939')
         r = _decode_sm_tpdu(tpdu)
         self.assertEqual(r['da'], '455')
         self.assertEqual(r['encoding'], '8-bit data')
         self.assertEqual(r['msg_class'], 0)
-        self.assertEqual(r['vp'], 'A505326C333939')
+        self.assertEqual(r['vp'], '23h00m')
+        self.assertEqual(r['payload'], '326C333939')
+        self.assertEqual(r['text'], '2l399')
+
+    def _submit_vp(self, first, vp):
+        da = b'\x81' + self._bcd('999')
+        return (bytes([first, 0x2A, len(da)]) + da + b'\x00\x00' +
+                vp + b'\x00')
+
+    def test_submit_vp_enhanced_formats(self):
+        # TS 23.040 V19.0.0 §9.2.3.12.3 pp. 67-68.
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        # 0x09 = SMS-SUBMIT + TP-VPF 01 (enhanced).
+        r = _decode_sm_tpdu(self._submit_vp(0x09, bytes.fromhex('00000000000000')))
+        self.assertEqual(r['mti'], 'SMS-SUBMIT')
+        self.assertEqual(r['vp'], 'enhanced: no validity period')
+        r = _decode_sm_tpdu(self._submit_vp(0x09, bytes.fromhex('018F0000000000')))
+        self.assertEqual(r['vp'], 'enhanced: relative 720 min')
+        r = _decode_sm_tpdu(self._submit_vp(0x09, bytes.fromhex('021E0000000000')))
+        self.assertEqual(r['vp'], 'enhanced: relative 30 s')
+        r = _decode_sm_tpdu(self._submit_vp(0x09, bytes.fromhex('03325400000000')))
+        self.assertEqual(r['vp'], 'enhanced: relative 23:45:00')
+
+    def test_submit_vp_enhanced_single_shot_and_fallbacks(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu, _decode_vp_enhanced
+        r = _decode_sm_tpdu(self._submit_vp(0x09, bytes.fromhex('418F0000000000')))
+        self.assertEqual(r['vp'], 'enhanced: relative 720 min, single shot')
+        r = _decode_sm_tpdu(self._submit_vp(0x09, bytes.fromhex('40000000000000')))
+        self.assertEqual(r['vp'], 'enhanced: no validity period, single shot')
+        # Reserved format 100, zero relative seconds, extension bit and
+        # non-zero reserved bits all fall back to the raw VP hex.
+        for vp in ('04123456789012', '02000000000000',
+                   '80123456789012', '09123456789012'):
+            r = _decode_sm_tpdu(self._submit_vp(0x09, bytes.fromhex(vp)))
+            self.assertEqual(r['vp'], vp.upper(), vp)
+        self.assertEqual(_decode_vp_enhanced(bytes.fromhex('0000')), '0000')
 
     def test_8bit_ascii_text(self):
         from simtrace_analyser.decode import _decode_sm_tpdu
@@ -790,7 +840,7 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
     def test_status_report_fields(self):
         from simtrace_analyser.decode import _decode_sm_tpdu
         # 0x2E = MTI 2 + TP-MMS(bit2) + TP-LP(bit3) + TP-SRQ(bit5).
-        r = _decode_sm_tpdu(self._status_tpdu(0x2E))
+        r = _decode_sm_tpdu(self._status_tpdu(0x2E), direction='mt')
         self.assertEqual(r['mti'], 'SMS-STATUS-REPORT')
         self.assertTrue(r['mm'])
         self.assertTrue(r['lp'])
@@ -806,7 +856,7 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
 
     def test_status_report_flag_bits_clear(self):
         from simtrace_analyser.decode import _decode_sm_tpdu
-        r = _decode_sm_tpdu(self._status_tpdu(0x02))
+        r = _decode_sm_tpdu(self._status_tpdu(0x02), direction='mt')
         self.assertFalse(r['mm'])
         self.assertFalse(r['lp'])
         self.assertFalse(r['srq'])
@@ -815,7 +865,7 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
         from simtrace_analyser.decode import _decode_sm_tpdu
         # TP-PI bit2 = TP-UDL present, DCS absent -> DCS defaults to 0x00.
         tail = bytes([0x04, 0x05]) + bytes.fromhex('E8329BFD06')
-        r = _decode_sm_tpdu(self._status_tpdu(0x02, tail))
+        r = _decode_sm_tpdu(self._status_tpdu(0x02, tail), direction='mt')
         self.assertEqual(r['pi'], '04')
         self.assertEqual(r['dcs'], 0)
         self.assertEqual(r['encoding'], 'GSM 7-bit')
@@ -825,7 +875,7 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
     def test_status_report_pi_pid_dcs_udl(self):
         from simtrace_analyser.decode import _decode_sm_tpdu
         tail = bytes([0x07, 0x00, 0x04, 0x02]) + b'Hi'
-        r = _decode_sm_tpdu(self._status_tpdu(0x02, tail))
+        r = _decode_sm_tpdu(self._status_tpdu(0x02, tail), direction='mt')
         self.assertEqual(r['pi'], '07')
         self.assertEqual(r['pid'], 0)
         self.assertEqual(r['pid_name'], 'SME-to-SME (implicit)')
@@ -837,7 +887,7 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
 
     def test_status_report_pi_zero_has_no_optional_data(self):
         from simtrace_analyser.decode import _decode_sm_tpdu
-        r = _decode_sm_tpdu(self._status_tpdu(0x02, bytes([0x00])))
+        r = _decode_sm_tpdu(self._status_tpdu(0x02, bytes([0x00])), direction='mt')
         self.assertEqual(r['pi'], '00')
         self.assertNotIn('pid', r)
         self.assertNotIn('dcs', r)
@@ -847,7 +897,7 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
         from simtrace_analyser.decode import _decode_sm_tpdu
         # Bit7 set: a second TP-PI octet follows (its bit2 marks TP-UDL).
         tail = bytes([0x80, 0x04, 0x05]) + bytes.fromhex('E8329BFD06')
-        r = _decode_sm_tpdu(self._status_tpdu(0x02, tail))
+        r = _decode_sm_tpdu(self._status_tpdu(0x02, tail), direction='mt')
         self.assertEqual(r['pi'], '80 04')
         self.assertEqual(r['dcs'], 0)
         self.assertEqual(r['text'], 'hello')
@@ -857,7 +907,7 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
         # First octet with TP-UDHI (bit6) + MTI 2.
         udh = bytes.fromhex('050003010201')
         tail = bytes([0x07, 0x00, 0x04, len(udh) + 2]) + udh + b'Hi'
-        r = _decode_sm_tpdu(self._status_tpdu(0x42, tail))
+        r = _decode_sm_tpdu(self._status_tpdu(0x42, tail), direction='mt')
         self.assertTrue(r['udhi'])
         self.assertEqual(r['udh'][0]['data'], {'reference': 1, 'max': 2, 'seq': 1})
         self.assertEqual(r['concat'], {'reference': 1, 'max': 2, 'seq': 1,
@@ -907,8 +957,9 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
     def test_command_fields_and_zero_address_length(self):
         from simtrace_analyser.decode import _decode_sm_tpdu
         cd = bytes.fromhex('050003110201AABB')
-        tpdu = (bytes([0x63, 0x07, 0x00, 0x00, 0x05, 0x00, 0x00, len(cd)]) + cd)
-        r = _decode_sm_tpdu(tpdu)
+        # 0x62 = MTI 2 (SMS-COMMAND, MS to SC) + TP-UDHI + TP-SRR.
+        tpdu = (bytes([0x62, 0x07, 0x00, 0x00, 0x05, 0x00, 0x00, len(cd)]) + cd)
+        r = _decode_sm_tpdu(tpdu, direction='mo')
         self.assertEqual(r['mti'], 'SMS-COMMAND')
         self.assertTrue(r['udhi'])
         self.assertTrue(r['srr'])
@@ -933,15 +984,46 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
     def test_command_without_udh_keeps_cd(self):
         from simtrace_analyser.decode import _decode_sm_tpdu
         cd = bytes.fromhex('A1B2')
-        # 0x03 = MTI 3, TP-UDHI clear, TP-SRR clear.
-        tpdu = (bytes([0x03, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00, len(cd)]) + cd)
-        r = _decode_sm_tpdu(tpdu)
+        # 0x02 = MTI 2 (SMS-COMMAND, MS to SC), TP-UDHI/TP-SRR clear.
+        tpdu = (bytes([0x02, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00, len(cd)]) + cd)
+        r = _decode_sm_tpdu(tpdu, direction='mo')
         self.assertFalse(r['srr'])
         self.assertFalse(r['udhi'])
         self.assertEqual(r['ct'], 1)
         self.assertEqual(r['ct_name'], 'Cancel Status Report Request')
         self.assertEqual(r['cd'], 'A1B2')
         self.assertNotIn('udh', r)
+
+    def test_mti2_direction_selects_status_report_or_command(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        cd = bytes.fromhex('A1B2')
+        tpdu = (bytes([0x02, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00, len(cd)]) + cd)
+        mo = _decode_sm_tpdu(tpdu, direction='mo')
+        self.assertEqual(mo['mti'], 'SMS-COMMAND')
+        self.assertEqual(mo['ct'], 1)
+        mt = _decode_sm_tpdu(tpdu, direction='mt')
+        self.assertEqual(mt['mti'], 'SMS-STATUS-REPORT')
+        self.assertNotIn('ct', mt)
+        self.assertNotIn('ct_name', mt)
+        self.assertEqual(_decode_sm_tpdu(tpdu, direction='MO')['mti'],
+                         'SMS-COMMAND')
+        self.assertEqual(_decode_sm_tpdu(tpdu, direction='MT')['mti'],
+                         'SMS-STATUS-REPORT')
+        # No direction keeps the historical status-report reading.
+        self.assertEqual(_decode_sm_tpdu(tpdu)['mti'], 'SMS-STATUS-REPORT')
+
+    def test_mti3_reserved_uses_deliver_layout(self):
+        from simtrace_analyser.decode import _decode_sm_tpdu
+        oa = b'\x91' + self._bcd('79031234567')
+        tpdu = (b'\x03' + bytes([11]) + oa + b'\x00\x00' + b'\x00' * 7 +
+                b'\x05' + bytes.fromhex('E8329BFD06'))
+        r = _decode_sm_tpdu(tpdu, direction='mt')
+        self.assertEqual(r['mti'], 'Reserved')
+        self.assertEqual(r['oa'], '+79031234567')
+        self.assertEqual(r['text'], 'hello')
+        self.assertNotIn('ct', r)
+        self.assertNotIn('ct_name', r)
+        self.assertEqual(_decode_sm_tpdu(b'\x03')['mti'], 'Reserved')
 
     def test_udh_06_smsc_control_parameters(self):
         from simtrace_analyser.decode import _decode_udh
@@ -974,10 +1056,11 @@ class TestSmsStatusReportAndCommand(unittest.TestCase):
 
     def test_malformed_status_and_command_never_raise(self):
         from simtrace_analyser.decode import _decode_sm_tpdu
-        for raw in (b'\x02', b'\x03', b'\x62', b'\x63', b'\x6312',
-                    b'\x62\x01\x03\x91\x01', b'\x63\x00\x00\x00\x00\x00\x00\xff'):
-            r = _decode_sm_tpdu(raw)
-            self.assertIsInstance(r, dict)
+        for direction in (None, 'mt', 'mo'):
+            for raw in (b'\x02', b'\x03', b'\x62', b'\x63', b'\x6312',
+                        b'\x62\x01\x03\x91\x01', b'\x63\x00\x00\x00\x00\x00\x00\xff'):
+                r = _decode_sm_tpdu(raw, direction=direction)
+                self.assertIsInstance(r, dict)
 
 
 class TestSmsConcatAndReassembly(unittest.TestCase):
@@ -1453,6 +1536,19 @@ class TestProactiveDecode(unittest.TestCase):
         self.assertEqual(t['pid_name'], 'SME-to-SME (implicit)')
         self.assertEqual(t['encoding'], '8-bit data')
         self.assertEqual(t['text'], 'Hi')
+
+    def test_send_short_message_command_mo(self):
+        # SEND SHORT MESSAGE is MS to SC: MTI 2 decodes as SMS-COMMAND.
+        cmd_tpdu = bytes([0x02, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00])
+        inner = (bytes.fromhex('8103011300') + bytes.fromhex('82028283') +
+                 bytes([0x0B, len(cmd_tpdu)]) + cmd_tpdu)
+        body = bytes([0xD0, len(inner)]) + inner
+        apdu = bytes([0x80, 0x12, 0x00, 0x00, len(body)]) + body + b'\x90\x00'
+        r = decode_message(apdu)
+        self.assertEqual(r['cat_command'], 'SEND SHORT MESSAGE')
+        self.assertEqual(r['cmd']['tpdu']['mti'], 'SMS-COMMAND')
+        self.assertEqual(r['cmd']['tpdu']['ct'], 1)
+        self.assertEqual(r['cmd']['tpdu']['mn'], 2)
 
     def test_setup_menu_long_form_length(self):
         # Real Mi A1 startup trace: D0 length encoded as 0x81 0xBC (188 bytes).
@@ -2100,6 +2196,20 @@ class TestFileDecoders(unittest.TestCase):
         self.assertEqual(f['tpdu']['mti'], 'SMS-SUBMIT')
         self.assertEqual(f['tpdu']['da'], '999')
         self.assertEqual(f['tpdu']['text'], 'Hi')
+
+    def test_sms_record_direction_drives_mti2(self):
+        from simtrace_analyser.decode import _decode_file_data
+        # Status 0x01 (MT, message read) + SMS-STATUS-REPORT (MTI 2).
+        status_tpdu = bytes.fromhex('02070000') + b'\x00' * 7 + b'\x00' * 7 + b'\x00'
+        f = _decode_file_data('6f3c', bytes([0x01, 0x00]) + status_tpdu)
+        self.assertEqual(f['direction'], 'MT')
+        self.assertEqual(f['tpdu']['mti'], 'SMS-STATUS-REPORT')
+        # Status 0x07 (MO, message to be sent) + SMS-COMMAND (MTI 2).
+        cmd_tpdu = bytes([0x02, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00])
+        f = _decode_file_data('6f3c', bytes([0x07, 0x00]) + cmd_tpdu)
+        self.assertEqual(f['direction'], 'MO')
+        self.assertEqual(f['tpdu']['mti'], 'SMS-COMMAND')
+        self.assertEqual(f['tpdu']['ct'], 1)
 
     def test_loci(self):
         from simtrace_analyser.decode import _decode_file_data
@@ -4716,6 +4826,19 @@ class TestServiceTablesAndScalars(unittest.TestCase):
         self.assertEqual(sorted(_decode_plmn_act(0x008C)),
                          ['EC-GSM-IoT', 'GSM'])
 
+    def test_phase_names(self):
+        from simtrace_analyser.decode import _decode_phase, _decode_file_data
+        # TS 51.011 V4.15.0 §10.3.19 pp. 50-51.
+        self.assertEqual(_decode_phase(bytes([0x00])),
+                         {'phase': 'phase 1'})
+        self.assertEqual(_decode_phase(bytes([0x02])),
+                         {'phase': 'phase 2'})
+        self.assertEqual(_decode_phase(bytes([0x03])),
+                         {'phase': 'phase 2 and PROFILE DOWNLOAD required'})
+        self.assertEqual(_decode_file_data('6fae', bytes([0x03]), df='df_gsm')
+                         ['phase'],
+                         'phase 2 and PROFILE DOWNLOAD required')
+
     def test_fplmn_skips_ff_slots(self):
         from simtrace_analyser.decode import _decode_fplmn, _decode_plmn_list
         r = _decode_fplmn(bytes.fromhex('22F860FFFFFF62F210'))
@@ -4833,6 +4956,92 @@ class TestAdnAndBdnLayout(unittest.TestCase):
         self.assertEqual(r['name'], 'B HA 1 Sic')
         self.assertEqual(r['number'], '6082658001')
         self.assertNotIn('cmi', r)
+
+
+class TestIciOciDecoders(unittest.TestCase):
+    """TS 31.102 V18.10.0 §4.2.33 pp. 54-58 (EF.ICI, X+28), §4.2.34 p. 58
+    (EF.OCI, X+27)."""
+
+    ICI = bytes.fromhex('414206912143658709FFFFFFFFFF0304'
+                        '62802141030021' '00003C' '00' '000205')
+    OCI = bytes.fromhex('414206912143658709FFFFFFFFFF0304'
+                        '62802141030021' '00003C' '01FF03')
+
+    def test_ici_record(self):
+        from simtrace_analyser.decode import _decode_file_data, _file_summary
+        self.assertEqual(len(self.ICI), 2 + 28)
+        r = _decode_file_data('6f80', self.ICI, df='7fff')
+        self.assertEqual(r['ef'], 'EF_ICI')
+        self.assertEqual(r['name'], 'AB')
+        self.assertEqual(r['number'], '+1234567890')
+        self.assertEqual(r['ccp2'], 3)
+        self.assertEqual(r['ext5'], 4)
+        self.assertEqual(r['date_time'],
+                         '2026-08-12 14:30:00 (UTC+03:00)')
+        self.assertEqual(r['duration'], 60)
+        self.assertEqual(r['status'], 'answered')
+        self.assertEqual(r['link_book'], 'global')
+        self.assertEqual(r['link_pbr'], 2)
+        self.assertEqual(r['link_adn'], 5)
+        self.assertEqual(_file_summary(r), 'AB +1234567890')
+
+    def test_oci_record(self):
+        from simtrace_analyser.decode import _decode_file_data
+        self.assertEqual(len(self.OCI), 2 + 27)
+        r = _decode_file_data('6f81', self.OCI, df='7fff')
+        self.assertEqual(r['ef'], 'EF_OCI')
+        self.assertEqual(r['name'], 'AB')
+        self.assertEqual(r['number'], '+1234567890')
+        self.assertEqual(r['ccp2'], 3)
+        self.assertEqual(r['ext5'], 4)
+        self.assertEqual(r['date_time'],
+                         '2026-08-12 14:30:00 (UTC+03:00)')
+        self.assertEqual(r['duration'], 60)
+        self.assertNotIn('status', r)
+        self.assertEqual(r['link_book'], 'local')
+        self.assertIsNone(r['link_pbr'])
+        self.assertEqual(r['link_adn'], 3)
+
+    def test_ici_not_answered_and_no_link(self):
+        from simtrace_analyser.decode import _decode_ici
+        raw = bytearray(self.ICI)
+        raw[-4] = 0x01  # call status: not answered
+        raw[-3:] = b'\xff\xff\xff'  # no phone-book link
+        r = _decode_ici(bytes(raw))
+        self.assertEqual(r['status'], 'not answered')
+        self.assertNotIn('link_book', r)
+        self.assertNotIn('link_pbr', r)
+        self.assertNotIn('link_adn', r)
+
+    def test_ici_ff_fields_and_invalid_datetime(self):
+        from simtrace_analyser.decode import _decode_ici
+        # All-FF apart from the status: invalid contents stay FF per §4.2.33.
+        raw = (bytes.fromhex('414206912143658709FFFFFFFFFF') +
+               b'\xff\xff' + b'\xff' * 7 + b'\xff' * 3 +
+               b'\x00' + b'\xff' * 3)
+        r = _decode_ici(raw)
+        self.assertEqual(r['name'], 'AB')
+        self.assertEqual(r['number'], '+1234567890')
+        self.assertNotIn('ccp2', r)
+        self.assertNotIn('ext5', r)
+        self.assertIsNone(r['date_time'])
+        self.assertIsNone(r['duration'])
+        self.assertEqual(r['status'], 'answered')
+        self.assertNotIn('link_book', r)
+        # Non-FF but invalid BCD date is kept raw.
+        bad = bytearray(self.ICI)
+        bad[2 + 1 + 1 + 10 + 2] = 0xA0  # year high nibble > 9
+        self.assertEqual(_decode_ici(bytes(bad))['date_time'],
+                         'A0802141030021')
+
+    def test_call_record_empty_and_short(self):
+        from simtrace_analyser.decode import _decode_ici, _decode_oci
+        self.assertEqual(_decode_ici(b'\xff' * 30), {'empty': True})
+        self.assertEqual(_decode_oci(b'\xff' * 29), {'empty': True})
+        self.assertEqual(_decode_ici(bytes.fromhex('4142')),
+                         {'raw': '4142'})
+        self.assertEqual(_decode_oci(bytes.fromhex('4142')),
+                         {'raw': '4142'})
 
 
 class TestPnnTextVectors(unittest.TestCase):

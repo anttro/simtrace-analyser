@@ -625,6 +625,43 @@ test('fileRows: SMS TPDU status-report, command and reassembly fields', () => {
 	assert.equal(htmlRow(reas, 'Text (reassembled)'), 'joined text');
 });
 
+test('fileRows: EF.ICI / EF.OCI call-record fields', () => {
+	const ici = fileRows({
+		ef: 'EF_ICI', fid: '6F80',
+		name: 'AB', number: '+1234567890',
+		ccp2: 3, ext5: 4,
+		date_time: '2026-08-12 14:30:00 (UTC+03:00)',
+		duration: 60, status: 'answered',
+		link_book: 'global', link_pbr: 2, link_adn: 5,
+	});
+	assert.equal(htmlRow(ici, 'Name'), 'AB');
+	assert.equal(htmlRow(ici, 'Number'), '+1234567890');
+	assert.equal(htmlRow(ici, 'CCP2'), '0x03');
+	assert.equal(htmlRow(ici, 'Ext5'), '0x04');
+	assert.equal(htmlRow(ici, 'Date/time'), '2026-08-12 14:30:00 (UTC+03:00)');
+	assert.equal(htmlRow(ici, 'Duration'), '60 s');
+	assert.equal(htmlRow(ici, 'Call status'), 'answered');
+	assert.equal(htmlRow(ici, 'Phonebook link'), 'global · PBR 2 · ADN 5');
+
+	const oci = fileRows({
+		ef: 'EF_OCI', fid: '6F81',
+		name: 'AB', number: '+1234567890', duration: 0,
+		date_time: null, link_book: 'local', link_pbr: null, link_adn: 3,
+	});
+	assert.equal(htmlRow(oci, 'Duration'), '0 s');
+	assert.equal(htmlRow(oci, 'Date/time'), undefined);
+	assert.equal(htmlRow(oci, 'Phonebook link'), 'local · ADN 3');
+	assert.equal(htmlRow(oci, 'Call status'), undefined);
+
+	// EF.SMS keeps its own status rendering, never "Call status".
+	const sms = fileRows({
+		ef: 'EF_SMS', fid: '6F3C',
+		direction: 'MO', status: 'message to be sent',
+	});
+	assert.equal(htmlRow(sms, 'SMS'), 'MO — message to be sent');
+	assert.equal(htmlRow(sms, 'Call status'), undefined);
+});
+
 test('openChannelRows: connection objects and malformed raw', () => {
 	const rows = openChannelRows('Push', {
 		command_name: 'OPEN CHANNEL',

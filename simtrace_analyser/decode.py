@@ -2300,6 +2300,54 @@ def _decode_vp_relative(v):
     return None
 
 
+def _decode_vp_enhanced(vp):
+    """Decode a 7-octet enhanced TP-Validity-Period (TS 23.040 §9.2.3.12.3).
+
+    TS 23.040 V19.0.0 §9.2.3.12.3 pp. 67-68: octet 1 is the functionality
+    indicator - bit7 extension, bit6 single-shot SM, bits5-3 reserved,
+    bits2-0 format: 000 no validity period, 001 relative format (following
+    octet as §9.2.3.12.1), 010 relative integer seconds (zero reserved),
+    011 relative semi-octet Hours/Minutes/Seconds, 100-111 reserved.
+    Extension/reserved/malformed fields stay raw hex.
+    """
+    raw = vp.hex().upper()
+    if len(vp) < 7:
+        return raw
+    b = vp[0]
+    if b & 0x80:  # extended functionality indicator - keep raw (guarded)
+        return raw
+    if b & 0x38:  # reserved bits must be set to zero
+        return raw
+    fmt = b & 0x07
+    single = bool(b & 0x40)
+    if fmt == 0:
+        text = 'enhanced: no validity period'
+    elif fmt == 1:
+        rel = _decode_vp_relative(vp[1])
+        if not rel:
+            return raw
+        text = f'enhanced: relative {rel}'
+    elif fmt == 2:
+        secs = vp[1]
+        if secs == 0:  # undefined and reserved for future use
+            return raw
+        text = f'enhanced: relative {secs} s'
+    elif fmt == 3:
+        if any((x >> 4) > 9 or (x & 0x0F) > 9 for x in vp[1:4]):
+            return raw
+        hh = (vp[1] & 0x0F) * 10 + (vp[1] >> 4)
+        mi = (vp[2] & 0x0F) * 10 + (vp[2] >> 4)
+        ss = (vp[3] & 0x0F) * 10 + (vp[3] >> 4)
+        if hh > 23 or mi > 59 or ss > 59:
+            return raw
+        text = f'enhanced: relative {_decode_timer_value(vp[1:4])}'
+    else:
+        return raw
+    if single:
+        text += ', single shot'
+    return text
+
+
 def _decode_8bit_text(data):
     """Best-effort printable text for 8-bit TP-UD data.
 
@@ -2471,16 +2519,36 @@ def _decode_command_type(ct):
     return 'unknown'
 
 
-def _decode_sm_tpdu(data):
-    """Decode a GSM 03.40 (TS 23.040) SM TPDU."""
+def _decode_sm_tpdu(data, direction=None):
+    """Decode a GSM 03.40 (TS 23.040) SM TPDU.
+
+    *direction* is 'mt' (SC to MS) or 'mo' (MS to SC), case-insensitive.
+    TS 23.040 V19.0.0 §9.2.3.1 pp. 62-63: TP-MTI is direction-dependent -
+    '10' is SMS-STATUS-REPORT (SC to MS) or SMS-COMMAND (MS to SC), and
+    '11' is Reserved (an MS receiving it processes the message as if it
+    were an SMS-DELIVER but stores it exactly as received).  With no
+    direction (None), MTI 2 keeps the historical SMS-STATUS-REPORT reading.
+    """
     if not data:
         return {}
+    dir_norm = None
+    if isinstance(direction, str):
+        d = direction.strip().lower()
+        if d in ('mt', 'mo'):
+            dir_norm = d
     mti = data[0] & 0x03
-    mti_names = {0: 'SMS-DELIVER', 1: 'SMS-SUBMIT', 2: 'SMS-STATUS-REPORT', 3: 'SMS-COMMAND'}
+    if mti == 0:
+        mti_name = 'SMS-DELIVER'
+    elif mti == 1:
+        mti_name = 'SMS-SUBMIT'
+    elif mti == 2:
+        mti_name = 'SMS-COMMAND' if dir_norm == 'mo' else 'SMS-STATUS-REPORT'
+    else:
+        mti_name = 'Reserved'
     udhi = bool(data[0] & 0x40)
-    result = {'mti': mti_names.get(mti, f'unknown ({mti})'), 'udhi': udhi}
+    result = {'mti': mti_name, 'udhi': udhi}
 
-    if mti == 0:  # SMS-DELIVER
+    if mti in (0, 3):  # SMS-DELIVER; MTI 3 Reserved uses the same layout
         i = 1
         if i < len(data):
             oa_len = data[i]
@@ -2528,24 +2596,26 @@ def _decode_sm_tpdu(data):
             result['dcs_info'] = _decode_dcs_full(result['dcs'])
             result['encoding'] = result['dcs_info']['encoding']
             result['msg_class'] = result['dcs_info']['msg_class']
-        if vpf == 1:  # relative: 1-octet validity period
+        # TS 23.040 V19.0.0 §9.2.3.3 p. 63 (bits 4-3 of the first octet):
+        # 00 absent, 01 enhanced, 10 relative, 11 absolute.
+        if vpf == 2:  # relative: 1-octet validity period
             if i < len(data):
                 vp = _decode_vp_relative(data[i])
                 if vp:
                     result['vp'] = vp
             i += 1
-        elif vpf == 2:  # absolute: 7-octet validity period (semi-octet time)
+        elif vpf == 3:  # absolute: 7-octet validity period (semi-octet time)
             vp = _decode_datetime(data[i:i + 7])
             result['vp'] = vp if vp else data[i:i + 7].hex().upper()
             i += 7
-        elif vpf == 3:  # enhanced: 7-octet validity period
-            result['vp'] = data[i:i + 7].hex().upper()
+        elif vpf == 1:  # enhanced: 7-octet validity period (§9.2.3.12.3)
+            result['vp'] = _decode_vp_enhanced(data[i:i + 7])
             i += 7
         if i < len(data):
             udl = data[i]
             i += 1
             result = _decode_ud(data[i:], udl, result.get('dcs', 0), udhi, result)
-    elif mti == 2:  # SMS-STATUS-REPORT (TS 23.040 §9.2.2.3 pp. 59-61)
+    elif mti == 2 and dir_norm != 'mo':  # SMS-STATUS-REPORT (SC to MS)
         try:
             b0 = data[0]
             result['mm'] = bool(b0 & 0x04)   # bit2 TP-MMS
@@ -2622,7 +2692,7 @@ def _decode_sm_tpdu(data):
                     result['msg_class'] = result['dcs_info']['msg_class']
         except Exception:
             pass
-    elif mti == 3:  # SMS-COMMAND (TS 23.040 §9.2.2.4 pp. 61-62)
+    elif mti == 2:  # SMS-COMMAND (MS to SC, TS 23.040 §9.2.2.4 pp. 61-62)
         try:
             result['srr'] = bool(data[0] & 0x20)  # bit5 TP-SRR
             i = 1
@@ -3414,7 +3484,7 @@ def _decode_envelope(body):
             if base == _P_ADDRESS and v:
                 result['smsc'] = _decode_bcd_address(v)
             elif base == _P_SMS_TPDU and v:
-                result['tpdu'] = _decode_sm_tpdu(v)
+                result['tpdu'] = _decode_sm_tpdu(v, direction='mt')
             else:
                 raw_tlv.append({'tag': f'{base:02X}', 'value': v.hex().upper()})
         elif tag == 0xD2:  # CELL BROADCAST DOWNLOAD
@@ -4100,7 +4170,7 @@ def _decode_proactive(body):
         elif base == _P_ITEM and len(value) >= 2:
             items.append({'id': value[0], 'text': _decode_annex_a(value[1:])})
         elif base == _P_SMS_TPDU and value:
-            result['tpdu'] = _decode_sm_tpdu(value)
+            result['tpdu'] = _decode_sm_tpdu(value, direction='mo')
         elif base == _P_DURATION:
             result['duration'] = _decode_duration(value)
         elif base == _P_RESPONSE_LEN and len(value) >= 2:
@@ -4573,7 +4643,9 @@ EST_SERVICES = {
     3: 'APN Control List (ACL)',
 }
 
-_PHASE_NAMES = {0x00: 'phase 1', 0x02: 'phase 2', 0x03: 'phase 2 and higher'}
+# TS 51.011 V4.15.0 §10.3.19 pp. 50-51 — EFPhase (6FAE) codings.
+_PHASE_NAMES = {0x00: 'phase 1', 0x02: 'phase 2',
+                0x03: 'phase 2 and PROFILE DOWNLOAD required'}
 
 
 def _decode_service_table(raw, table):
@@ -4700,6 +4772,67 @@ def _decode_adn(raw, p1=None, layout=14):
     return out
 
 
+def _decode_call_info(raw, layout, with_status):
+    """Shared EF.ICI / EF.OCI call-record decoder (TS 31.102 V18.10.0).
+
+    EF.ICI (6F80) is X+28 bytes (§4.2.33 pp. 54-58) and EF.OCI (6F81) is
+    X+27 bytes (§4.2.34 p. 58), the same layout without the call-status
+    byte: alpha (EF.ADN coding), length of BCD number contents, TON/NPI,
+    10-byte number/SSC, CCP2 id, EXT5 id, 7-byte extended-BCD call
+    date/time, 3-byte big-endian duration in seconds, optional call
+    status (b1: 0 answered / 1 not answered) and a 3-byte phone-book link
+    (b1 of byte 1: 0 global DF.TELECOM / 1 local USIM-specific, then
+    EF.PBR record number, EF.ADN record number; FFFFFF = no link).
+    """
+    if not raw or all(b == 0xff for b in raw):
+        return {'empty': True}
+    if len(raw) < layout:
+        return {'raw': raw.hex().upper()}
+    x = len(raw) - layout
+    alpha = raw[:x].rstrip(b'\xff')
+    if alpha and _looks_like_ber_tlv(alpha):
+        return {'raw': raw.hex().upper()}
+    name = _decode_annex_a(alpha) if alpha else ''
+    number = _decode_bcd_address(raw[x + 1:x + 12])
+    out = {'name': name, 'number': number}
+    if raw[x + 12] != 0xff:
+        out['ccp2'] = raw[x + 12]
+    if raw[x + 13] != 0xff:
+        out['ext5'] = raw[x + 13]
+    dt_raw = raw[x + 14:x + 21]
+    if all(b == 0xff for b in dt_raw):
+        out['date_time'] = None
+    else:
+        dt = _decode_datetime(dt_raw)
+        out['date_time'] = dt if dt else dt_raw.hex().upper()
+    dur_raw = raw[x + 21:x + 24]
+    if all(b == 0xff for b in dur_raw):
+        out['duration'] = None
+    else:
+        out['duration'] = int.from_bytes(dur_raw, 'big')
+    if with_status:
+        out['status'] = ('not answered' if raw[x + 24] & 0x01
+                         else 'answered')
+        link = raw[x + 25:x + 28]
+    else:
+        link = raw[x + 24:x + 27]
+    if link != b'\xff\xff\xff':
+        out['link_book'] = 'local' if link[0] & 0x01 else 'global'
+        out['link_pbr'] = None if link[1] == 0xff else link[1]
+        out['link_adn'] = None if link[2] == 0xff else link[2]
+    return out
+
+
+def _decode_ici(raw, p1=None):
+    """EF.ICI (6F80) incoming-call record, TS 31.102 §4.2.33."""
+    return _decode_call_info(raw, 28, True)
+
+
+def _decode_oci(raw, p1=None):
+    """EF.OCI (6F81) outgoing-call record, TS 31.102 §4.2.34."""
+    return _decode_call_info(raw, 27, False)
+
+
 def _decode_sms_rec(raw, p1=None):
     """EF_SMS record (TS 51.011 §10.5.3): status byte + SMSC address + TPDU."""
     if not raw or all(b == 0xff for b in raw):
@@ -4731,7 +4864,8 @@ def _decode_sms_rec(raw, p1=None):
         i = 1 + sc_len
         tpdu_bytes = remainder[i:].rstrip(b'\xff')
         if tpdu_bytes:
-            out['tpdu'] = _decode_sm_tpdu(tpdu_bytes)
+            tpdu_dir = {'MT': 'mt', 'MO': 'mo'}.get(direction)
+            out['tpdu'] = _decode_sm_tpdu(tpdu_bytes, direction=tpdu_dir)
     return out
 
 
@@ -5659,8 +5793,8 @@ FILE_DECODERS = {
     '6f44': _decode_adn,
     '6f4d': lambda raw, p1=None: _decode_adn(raw, p1=p1, layout=15),
     '6fc7': _decode_adn,
-    '6f80': _decode_adn,
-    '6f81': _decode_adn,
+    '6f80': _decode_ici,
+    '6f81': _decode_oci,
     '6f45': _decode_cbmi,
     '6f48': _decode_cbmi,
     '6f50': _decode_cbmir,

@@ -2040,6 +2040,9 @@ function fileRows(f) {
     if (!f) return '';
     const title = f.ef ? `${f.ef} (0x${(f.fid || '').toUpperCase()})` : (f.fid || '').toUpperCase();
     const rows = [];
+    const fidUpper = String(f.fid || '').toUpperCase();
+    const isCallFile = f.ef === 'EF_ICI' || f.ef === 'EF_OCI' ||
+        fidUpper === '6F80' || fidUpper === '6F81';
     if (f.unknown) {
         rows.push(['File', `${f.ef || ('SFI ' + f.sfi)} — unresolved SFI reference`]);
     } else if (f.stale) {
@@ -2066,6 +2069,18 @@ function fileRows(f) {
         if (f.interval) rows.push(['Interval', f.interval]);
         if (f.ccp !== undefined) rows.push(['CCP', '0x' + hx(f.ccp, 2)]);
         if (f.ext1 !== undefined) rows.push(['Ext1', '0x' + hx(f.ext1, 2)]);
+        if (f.ccp2 !== undefined) rows.push(['CCP2', '0x' + hx(f.ccp2, 2)]);
+        if (f.ext5 !== undefined) rows.push(['Ext5', '0x' + hx(f.ext5, 2)]);
+        if (f.date_time !== undefined && f.date_time !== null) rows.push(['Date/time', f.date_time]);
+        if (f.duration !== undefined && f.duration !== null) rows.push(['Duration', f.duration + ' s']);
+        if (isCallFile && f.status !== undefined) rows.push(['Call status', f.status]);
+        if (f.link_book !== undefined || f.link_pbr !== undefined || f.link_adn !== undefined) {
+            const parts = [];
+            if (f.link_book) parts.push(f.link_book);
+            if (f.link_pbr !== undefined && f.link_pbr !== null) parts.push('PBR ' + f.link_pbr);
+            if (f.link_adn !== undefined && f.link_adn !== null) parts.push('ADN ' + f.link_adn);
+            rows.push(['Phonebook link', parts.join(' · ')]);
+        }
         if (f.cmi !== undefined) {
             rows.push(['Comparison method',
                 typeof f.cmi === 'number' ? '0x' + hx(f.cmi, 2) : f.cmi]);
@@ -4213,7 +4228,7 @@ function onSearchChange() {
 }
 
 // ──────────────────── Versioning ────────────────────
-const PWA_VERSION = '2.9.0';
+const PWA_VERSION = '2.9.1';
 const MIN_SERVER_VERSION = '2.3.0';
 
 function parseVersion(v) {

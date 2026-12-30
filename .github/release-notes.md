@@ -9,30 +9,23 @@ The UI is then served at http://127.0.0.1:8081/.  If your system Python is
 externally managed (PEP 668 — common on Arch and Fedora), install into a
 virtual environment first (`python3 -m venv .venv && . .venv/bin/activate`).
 
-**Highlights in 2.9.0**
+**Highlights in 2.9.1**
 
-- SMS enrichment: SMS-STATUS-REPORT (TP-RA/TP-DT/TP-ST, TP-PI optional
-  fields, TP-MMS/TP-LP/TP-SRQ) and SMS-COMMAND (TP-CT/TP-MN/TP-DA/TP-CD,
-  TP-SRR) decoding, UDH SMSC control parameters/UDH source indicator, and
-  multi-part concatenation reassembly across trace messages — both text
-  and SCP80 secured packets split over several SMS (including the GSM
-  7-bit UDH fill-bit fix).
-- Richer ENVELOPE decoding: EVENT DOWNLOAD event-specific objects —
-  channel status and data length, call causes, corrected access-technology
-  table, Network Rejection (tracking/routing area, update/attach type,
-  rejection cause), Data Connection Status Change and Slices Status Change;
-  unknown TLVs stay visible raw.
-- Push-SMS trigger decoding: GP RAM-over-HTTP administration trigger
-  parameters (connection/OPEN CHANNEL objects, PSK security, retry policy,
-  HTTP POST parameters) and TS 102 226 PUSH commands (compact or `AA`/`AE`
-  Command Scripting template); works directly for plaintext secrets data
-  and, after the existing client-side key entry, via the stateless
-  `POST /api/decode/scp80-data` endpoint (only decrypted payload bytes are
-  sent; the key never leaves the browser).
-- FCP/FCI reporting: every data object is preserved in `objects`, malformed
-  or truncated FCPs keep partial fields plus an `error`, and the file
-  descriptor now follows TS 102 221 Table 11.5 for the RFU `b8=1` row and
-  blank file-type rows.
+- Corrected SMS TPDU decoding against TS 23.040 V19.0.0: TP-MTI 2 is now
+  read by direction (SMS-STATUS-REPORT SC→MS, SMS-COMMAND MS→SC) using
+  context from SMS-PP download, SEND SHORT MESSAGE and EF.SMS records;
+  TP-MTI 3 (Reserved) is decoded as SMS-DELIVER fields without command
+  parsing.
+- Corrected TP-VPF (00 none, 01 relative, 10 enhanced, 11 absolute) and
+  added enhanced TP-VP decoding (no VP / relative / seconds / semi-octet
+  H:M:S, single-shot); this also fixes SMS-SUBMIT UD decoding for the
+  relative validity-period format used by real captures.
+- EF.ICI (`6F80`) and EF.OCI (`6F81`) now decode with their TS 31.102
+  X+28 / X+27 call-record layouts (alpha, number, CCP2, EXT5, call
+  date/time, duration, call status, phonebook link) instead of the EF.ADN
+  layout, with UI rows for the new fields.
+- EF.PHASE value `03` now shows the spec wording "phase 2 and PROFILE
+  DOWNLOAD required".
 
 The source archive is the same tree a clone would have: unzip it and run
 `./start.sh` (Linux/macOS) or `start.bat` (Windows).  Direct SIMtrace2 capture
